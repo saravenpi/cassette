@@ -78,6 +78,42 @@ export function pickProject(): Promise<string | null> {
 	});
 }
 
+/** Ask the user for an audio sample file, or null when they cancel. */
+export function pickAudioFile(): Promise<string | null> {
+	return open({
+		multiple: false,
+		directory: false,
+		filters: [
+			{
+				name: 'Audio',
+				extensions: [
+					'wav',
+					'mp3',
+					'flac',
+					'm4a',
+					'aac',
+					'ogg',
+					'oga',
+					'opus',
+					'aiff',
+					'aif',
+					'caf',
+					'alac',
+					'wma'
+				]
+			}
+		]
+	});
+}
+
+/** Ask the user for a folder to search for missing samples, or null when cancelled. */
+export function pickFolder(): Promise<string | null> {
+	return open({
+		multiple: false,
+		directory: true
+	});
+}
+
 /** Ask where to save a project, or null when they cancel. */
 export function pickSaveProject(defaultName?: string): Promise<string | null> {
 	return save({

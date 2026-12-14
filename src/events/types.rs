@@ -455,6 +455,15 @@ pub enum Event {
     LoadProject {
         path: Option<String>,
     },
+    /// Relink every block using `old_path` to `new_path` and load it.
+    RelinkSample {
+        old_path: String,
+        new_path: String,
+    },
+    /// Search `folder` recursively for any currently missing sample files.
+    SearchMissingSamples {
+        folder: String,
+    },
     /// Fold the named blocks of each track into one block spanning the first
     /// start to the last end, gaps left silent.
     ConsolidateBlocks {

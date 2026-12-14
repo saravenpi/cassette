@@ -114,6 +114,8 @@ fn kind(event: &Event, cursor_track: usize, recording: bool) -> Kind {
         | Event::AddBlock
         | Event::DeleteBlock
         | Event::ImportSample { .. }
+        | Event::RelinkSample { .. }
+        | Event::SearchMissingSamples { .. }
         | Event::CycleTrackKind
         | Event::RenameBlock
         | Event::ToggleMute

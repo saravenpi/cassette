@@ -290,7 +290,7 @@ describe('DragController block mismatch guard', () => {
 			cursor: { track: 0, beats: 0 },
 			tracks: [
 				{ name: 'Track 1', kind: 'midi', blocks: [] },
-				{ name: 'Track 2', kind: 'audio', blocks: [] }
+				{ name: 'Track 2', kind: 'audio', blocks: [{ name: 'Existing' }] }
 			]
 		};
 
@@ -355,6 +355,10 @@ describe('DragController block mismatch guard', () => {
 
 		expect(controller.state?.invalidTarget).toBe(true);
 
+		const pointerUpHandler = (controller as any).onPointerUp;
+		pointerUpHandler();
+		expect(controller.state?.released).toBe(true);
+
 		await controller.flush();
 		expect(controller.state?.targetTrack).toBe(0);
 		expect(sent).toContainEqual({
@@ -365,11 +369,6 @@ describe('DragController block mismatch guard', () => {
 				startBeats: 2
 			}
 		});
-
-		const pointerUpHandler = (controller as any).onPointerUp;
-		pointerUpHandler();
-		expect(controller.state?.released).toBe(true);
-		expect(controller.state?.targetTrack).toBe(0);
 
 		Object.defineProperty(globalThis, 'document', {
 			value: origDoc,

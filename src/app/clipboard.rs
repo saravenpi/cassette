@@ -216,6 +216,15 @@ impl App {
                 .blocks
                 .retain(|b| b.end_beats() <= start_beats || b.start_beats >= end_beats);
 
+            if self.song.tracks[target_track].blocks.is_empty()
+                && let Some(first) = lane_blocks.first()
+                && self.song.tracks[target_track].kind != first.kind
+            {
+                let old_kind = self.song.tracks[target_track].kind;
+                self.song.tracks[target_track].kind = first.kind;
+                self.sync_default_track_name(target_track, old_kind);
+            }
+
             for block_template in lane_blocks {
                 if self.song.tracks[target_track].blocks.len() >= MAX_BLOCKS {
                     break;

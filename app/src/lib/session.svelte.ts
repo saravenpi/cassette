@@ -101,6 +101,7 @@ class Session {
 	roll = $state<OpenBlock | null>(null);
 	armedAudioTrack = $state<number | null>(null);
 	audioTake = $state<{ track: number; startBeats: number } | null>(null);
+	insertBeat = $state<number | null>(null);
 
 	/** Pitches currently sounding from the keyboard or the audition keys. */
 	readonly heldPitches = new SvelteSet<number>();
@@ -690,9 +691,32 @@ class Session {
 
 	/** Paste clipboard contents at the marker on the selected track. */
 	pasteSelection(): void {
-		const group = selection.range === null ? this.blockGroup : [];
-		const track = group[0]?.track ?? this.snapshot?.cursor.track ?? 0;
-		const startBeats = this.snapshot?.transportPositionBeats ?? 0;
+		const range = selection.range;
+		const group = range === null ? this.blockGroup : [];
+		const track =
+			range?.firstTrack ??
+			group[0]?.track ??
+			(this.selectedTrack !== MASTER_TRACK ? this.selectedTrack : undefined) ??
+			this.snapshot?.cursor.track ??
+			0;
+		const clipLen = this.snapshot?.clipboard?.lengthBeats ?? 0;
+		let startBeats: number;
+		if (range !== null) {
+			startBeats = range.startBeats;
+		} else if (this.insertBeat !== null) {
+			startBeats = this.insertBeat;
+			if (clipLen > 0) this.insertBeat += clipLen;
+		} else {
+			const pos = this.snapshot?.transportPositionBeats ?? 0;
+			const cursor = this.snapshot?.cursor;
+			const cursorBlock =
+				cursor !== undefined ? this.snapshot?.tracks[cursor.track]?.blocks[cursor.block] : undefined;
+			if (pos === 0 && cursorBlock !== undefined) {
+				startBeats = cursorBlock.startBeats + cursorBlock.lengthBeats;
+			} else {
+				startBeats = pos;
+			}
+		}
 		this.dispatch({ pasteRange: { track, startBeats } });
 	}
 

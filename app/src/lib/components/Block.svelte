@@ -41,7 +41,6 @@
 	let { block, track, index, startBeats, lengthBeats, dragging, colorIndex }: Props = $props();
 
 	let wave = $state<Waveform | null>(null);
-	let lastDownAt = 0;
 	const fillColor = $derived(trackColor(colorIndex));
 
 	const left = $derived(beatsToPx(startBeats, session.zoom));
@@ -125,17 +124,16 @@
 
 	function onPointerDown(event: PointerEvent): void {
 		if (event.button !== 0) return;
-		const now = performance.now();
-		if (event.detail >= 2 || now - lastDownAt < 320) {
-			lastDownAt = 0;
+		if (event.detail >= 2) {
 			event.stopPropagation();
 			event.preventDefault();
 			session.drag.cancel();
 			onDoubleClick();
 			return;
 		}
-		lastDownAt = now;
 		event.stopPropagation();
+		session.deselectEffect();
+		session.insertBeat = null;
 		if (event.ctrlKey || event.metaKey) {
 			session.dispatch({ toggleBlockSelection: { track, block: index } });
 			selection.clear();
@@ -149,7 +147,6 @@
 		const element = event.currentTarget;
 		if (!(element instanceof HTMLElement)) return;
 		const grab = pxToBeats(event.clientX - element.getBoundingClientRect().left, session.zoom);
-		element.setPointerCapture(event.pointerId);
 		selection.clear();
 		if (block.selected && session.blockGroup.length > 1) {
 			session.drag.beginMove(track, index, block, grab);

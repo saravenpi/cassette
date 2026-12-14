@@ -427,6 +427,7 @@ impl RenderCore {
     /// Build a render core that mirrors `song`'s tracks and mixer.
     pub fn new(song: &Song, sample_rate: u32) -> Self {
         let mut synth = SynthEngine::new(sample_rate);
+        synth.set_tempo(song.bpm());
         synth.set_track_count(song.tracks.len());
         for (i, track) in song.tracks.iter().enumerate() {
             synth.configure_track(

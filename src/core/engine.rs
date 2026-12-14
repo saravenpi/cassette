@@ -117,7 +117,7 @@ impl AudioEngine {
         )
     }
 
-    fn start_with(
+    pub(crate) fn start_with(
         song: &Song,
         mut backend: Box<dyn AudioBackend>,
         sample_rate: u32,

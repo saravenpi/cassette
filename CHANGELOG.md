@@ -651,3 +651,15 @@ Loop points, frame-accurate note starts, and a review pass over v0.9.0.
 ### Changed
 
 - The export dialog pre-fills the project's name, or the last exported file name for an unsaved project.
+
+## [0.25.0] - 2026-12-14
+
+### Added
+
+- Missing sample recovery: loading a `.cassette` project automatically relinks moved samples found beside the project or in `Samples/`, and opens a Missing Samples dialog (also reachable from the status bar) to search a folder recursively or locate individual files.
+
+### Fixed
+
+- Live playback vs export parity: `RenderCore::new` now applies the song's tempo before initializing effects so tempo-synced delays do not glide from 120 BPM on export, and `App` caches loaded sample rates instead of re-decoding files on export.
+- Block drag-and-drop across tracks: removed premature pointer capture cancellation when moving a clip off its home lane, deferred single-block `placeBlock` flushes until pointer release to eliminate mid-drag lag and index-sorting races, and allowed dropping or pasting onto empty tracks of the other kind.
+- Block copy and paste: clicking a block or timeline lane clears any stale effect selection, and pasting uses the clicked timeline beat (advancing on repeated pastes) or right after the selected block instead of overwriting beat 0.

@@ -60,6 +60,14 @@ impl App {
         let mut moved = self.song.tracks[source].blocks.remove(block);
         moved.set_start(start_beats);
         let name = moved.name.clone();
+        if target != source
+            && self.song.tracks[target].blocks.is_empty()
+            && self.song.tracks[target].kind != moved.kind
+        {
+            let old_kind = self.song.tracks[target].kind;
+            self.song.tracks[target].kind = moved.kind;
+            self.sync_default_track_name(target, old_kind);
+        }
         let index = self.song.tracks[target].insert_block(moved);
         self.cursor = Cursor {
             track: target,

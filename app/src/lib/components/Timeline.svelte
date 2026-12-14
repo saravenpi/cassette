@@ -179,6 +179,10 @@
 			if (!drawn && !moved) {
 				selection.clear();
 				const endLane = laneUnder(e.clientX, e.clientY, session.zoom) ?? lane;
+				const endSnapped = snapBeats(endLane.beats, gridStep(session.zoom), e.altKey);
+				session.deselectEffect();
+				session.selectTrack(endLane.track);
+				session.insertBeat = Math.max(0, endSnapped);
 				session.dispatch({ selectTrack: { track: endLane.track } });
 			}
 		};

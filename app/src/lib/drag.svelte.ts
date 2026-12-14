@@ -195,7 +195,7 @@ export class DragController {
 	async flush(): Promise<void> {
 		const drag = this.state;
 		if (drag === null || !drag.dirty) return;
-		if (drag.group !== null && !drag.released) return;
+		if (drag.kind === 'move' && !drag.released) return;
 		if (drag.kind === 'trim' && drag.view.kind === 'midi' && !drag.released) return;
 		if (drag.invalidTarget) {
 			drag.targetTrack = drag.track;
@@ -291,9 +291,12 @@ export class DragController {
 			drag.targetTrack = drag.track + deltaTracks;
 		} else if (drag.kind === 'move') {
 			const startBeats = snapBeats(lane.beats - drag.grab, gridStep(this.context.zoom()), event.altKey);
-			const targetTrackKind = this.context.snapshot()?.tracks[lane.track]?.kind;
+			const targetTrack = this.context.snapshot()?.tracks[lane.track];
+			const canDrop =
+				targetTrack !== undefined &&
+				(drag.view.kind === targetTrack.kind || targetTrack.blocks.length === 0);
 			const wasInvalid = drag.invalidTarget;
-			if (drag.view.kind !== targetTrackKind) {
+			if (!canDrop) {
 				drag.invalidTarget = true;
 			} else {
 				drag.invalidTarget = false;

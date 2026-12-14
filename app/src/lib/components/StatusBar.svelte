@@ -4,10 +4,12 @@
 	 * sample rate and the keys worth keeping in mind.
 	 */
 
+	import { missingSamplesStore } from '$lib/missingSamples.svelte';
 	import { session } from '$lib/session.svelte';
 
 	const snapshot = $derived(session.snapshot);
 	const error = $derived(session.error);
+	const missingCount = $derived(snapshot?.missingSamples?.length ?? 0);
 </script>
 
 <footer>
@@ -18,6 +20,16 @@
 	<span class="error" role="alert">
 		{#if error !== null}{error}{/if}
 	</span>
+
+	{#if missingCount > 0}
+		<button
+			type="button"
+			class="missing-btn"
+			onclick={() => missingSamplesStore.open()}
+		>
+			{missingCount} missing sample{missingCount === 1 ? '' : 's'} — Recover
+		</button>
+	{/if}
 
 	<span class="keys">
 		<kbd>space</kbd> play
@@ -65,6 +77,21 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+
+	.missing-btn {
+		flex: none;
+		height: 20px;
+		padding: 0 8px;
+		border: 1px solid var(--alert);
+		background: transparent;
+		color: var(--alert);
+		font-size: 11px;
+		cursor: pointer;
+	}
+
+	.missing-btn:hover {
+		background: rgba(255, 255, 255, 0.06);
 	}
 
 	.keys {

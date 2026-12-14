@@ -86,6 +86,7 @@ pub struct App {
     /// Slot each loaded source file occupies, so one file dropped twice shares one.
     samples: HashMap<String, Slot>,
     loaded_samples: HashMap<Slot, std::sync::Arc<[f32]>>,
+    sample_rates: HashMap<Slot, u32>,
     slots: SlotAllocator,
     producer: Option<Producer<SampleMsg>>,
     sample_returns: Option<Consumer<Box<SampleTable>>>,
@@ -159,6 +160,7 @@ impl App {
             note_revision: 0,
             samples: HashMap::new(),
             loaded_samples: HashMap::new(),
+            sample_rates: HashMap::new(),
             slots: SlotAllocator::new(),
             producer,
             sample_returns,
@@ -458,6 +460,8 @@ impl App {
             Event::ExportStems { dir } => self.export_stems(dir),
             Event::ExportProject { path } => self.export_project(path),
             Event::LoadProject { path } => self.load_project(path),
+            Event::RelinkSample { old_path, new_path } => self.relink_sample(&old_path, &new_path),
+            Event::SearchMissingSamples { folder } => self.search_missing_samples(&folder),
             Event::ConsolidateBlocks { blocks } => self.consolidate_blocks(&blocks),
         }
     }
@@ -506,6 +510,7 @@ impl App {
                 self.scoped_track = None;
                 self.samples.clear();
                 self.loaded_samples.clear();
+                self.sample_rates.clear();
                 let sources: Vec<String> = self
                     .song
                     .tracks
@@ -697,6 +702,7 @@ impl App {
                     sidechain: None,
                 })
                 .collect(),
+            missing_samples: self.missing_samples(),
         }
     }
 }

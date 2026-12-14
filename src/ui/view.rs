@@ -232,6 +232,8 @@ pub struct UiState {
     pub master_level: f32,
     #[serde(default)]
     pub master_effects: Vec<EffectView>,
+    #[serde(default)]
+    pub missing_samples: Vec<String>,
 }
 
 impl UiState {
@@ -343,6 +345,7 @@ mod tests {
             master_volume: 0.85,
             master_level: 0.0,
             master_effects: Vec::new(),
+            missing_samples: Vec::new(),
         }
     }
 

@@ -14,6 +14,7 @@
 	import StatusBar from '$lib/components/StatusBar.svelte';
 	import Timeline from '$lib/components/Timeline.svelte';
 	import Mixer from '$lib/components/Mixer.svelte';
+	import MissingSamplesModal from '$lib/components/MissingSamplesModal.svelte';
 	import Settings from '$lib/components/Settings.svelte';
 	import Transport from '$lib/components/Transport.svelte';
 	import { AUDIO_EXTS } from '$lib/audio';
@@ -22,6 +23,7 @@
 	import { trackDropUnder } from '$lib/drag.svelte';
 	import { freeStart, gridStep, snapBeats } from '$lib/geometry';
 	import { projectTitle } from '$lib/project';
+	import { missingSamplesStore } from '$lib/missingSamples.svelte';
 	import { session } from '$lib/session.svelte';
 	import { settingsStore } from '$lib/settings.svelte';
 
@@ -47,7 +49,7 @@
 			) {
 				return;
 			}
-			if (settingsStore.isOpen) {
+			if (settingsStore.isOpen || missingSamplesStore.openState) {
 				return;
 			}
 			event.preventDefault();
@@ -68,6 +70,19 @@
 				session.snapshot?.projectPath ?? null,
 				session.snapshot?.projectDirty ?? false
 			);
+		}
+	});
+
+	let lastMissingSignature = '';
+	$effect(() => {
+		const missing = session.snapshot?.missingSamples ?? [];
+		const signature =
+			missing.length > 0 ? `${session.snapshot?.projectPath ?? ''}::${missing.join('|')}` : '';
+		if (signature && signature !== lastMissingSignature) {
+			lastMissingSignature = signature;
+			missingSamplesStore.open();
+		} else if (!signature) {
+			lastMissingSignature = '';
 		}
 	});
 
@@ -152,6 +167,7 @@
 
 <ContextMenu />
 <Settings />
+<MissingSamplesModal />
 
 <style>
 	.app {

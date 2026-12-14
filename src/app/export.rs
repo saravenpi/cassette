@@ -1,6 +1,5 @@
 //! Project audio export and file recording.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -165,16 +164,16 @@ impl App {
 
     /// Hand an offline render core every loaded sample, at its own rate.
     pub(super) fn load_samples_into(&self, core: &mut RenderCore) {
-        let rates = self.source_rates();
         if let Some(highest) = self.loaded_samples.keys().max() {
             core.push_sample(SampleMsg::Grow {
                 table: Box::new(SampleTable::with_capacity(*highest as usize + 1)),
             });
         }
         for (&slot, frames) in &self.loaded_samples {
-            let rate = rates
+            let rate = self
+                .sample_rates
                 .get(&slot)
-                .copied()
+                .map(|&rate| rate as f32)
                 .unwrap_or(core.sample_rate() as f32);
             core.push_sample(SampleMsg::Load {
                 slot,
@@ -211,16 +210,6 @@ impl App {
             }
         }
         output
-    }
-
-    fn source_rates(&self) -> HashMap<crate::core::sample::Slot, f32> {
-        self.samples
-            .iter()
-            .filter_map(|(source, &slot)| {
-                let sample = wav::decode(Path::new(source), usize::MAX).ok()?;
-                Some((slot, sample.sample_rate as f32))
-            })
-            .collect()
     }
 
     pub(crate) fn export_project(&mut self, target_path: Option<String>) {
@@ -315,10 +304,23 @@ impl App {
             .collect();
         sources.sort_unstable();
         sources.dedup();
-        let missing: Vec<String> = sources
-            .into_iter()
-            .filter(|source| self.load_sample_source(source).is_none())
-            .collect();
+        let project_dir = path.parent();
+        let mut relinked = 0usize;
+        let mut missing = Vec::new();
+        for source in sources {
+            if self.load_sample_source(&source).is_some() {
+                continue;
+            }
+            if let Some(dir) = project_dir
+                && let Some(found) = self.try_auto_relink(dir, &source)
+                && self.load_sample_source(&found).is_some()
+            {
+                self.replace_sample_source(&source, &found);
+                relinked += 1;
+                continue;
+            }
+            missing.push(source);
+        }
 
         self.resync();
 
@@ -332,6 +334,9 @@ impl App {
         let mut status = format!("loaded {file_name}");
         if !problems.is_empty() {
             status.push_str(&format!("; fixed: {}", problems.join(", ")));
+        }
+        if relinked > 0 {
+            status.push_str(&format!("; relinked {relinked} sample(s)"));
         }
         if !missing.is_empty() {
             status.push_str(&format!(
@@ -356,6 +361,7 @@ impl App {
         }
         self.samples.clear();
         self.loaded_samples.clear();
+        self.sample_rates.clear();
         self.slots.clear();
     }
 }
@@ -1008,5 +1014,156 @@ mod tests {
         assert_eq!(fresh.status, "loaded my_session.cassette");
         assert_eq!(fresh.project_path, Some(expected_path));
         assert!(!fresh.ui_state().project_dirty, "clean after loading");
+    }
+
+    struct CaptureBackend(
+        std::sync::Arc<std::sync::Mutex<Option<crate::core::audio::RenderFn>>>,
+        u32,
+    );
+
+    impl crate::core::audio::AudioBackend for CaptureBackend {
+        fn name(&self) -> &'static str {
+            "capture"
+        }
+        fn sample_rate(&self) -> u32 {
+            self.1
+        }
+        fn start(&mut self, render: crate::core::audio::RenderFn) -> Result<()> {
+            *self.0.lock().unwrap() = Some(render);
+            Ok(())
+        }
+        fn stop(&mut self) {}
+    }
+
+    #[test]
+    fn live_playback_matches_the_export_all_effects() {
+        use crate::events::Event;
+        use crate::models::EffectKind;
+        for kind in EffectKind::ALL {
+            let mut app = headless_app();
+            app.song.set_bpm(95.0);
+            app.resync();
+            app.submit(Event::CreateBlock {
+                track: 0,
+                start_beats: 0.0,
+                length_beats: 4.0,
+            });
+            for (i, start) in [0.0, 1.0, 2.0, 3.0].into_iter().enumerate() {
+                app.submit(Event::AddNote {
+                    track: 0,
+                    block: 0,
+                    pitch: 60 + i as u8 * 2,
+                    start_beats: start,
+                    length_beats: 0.75,
+                    velocity: 100,
+                });
+            }
+            app.submit(Event::AddEffect {
+                track: 0,
+                kind,
+                index: None,
+            });
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let song = app.song.clone();
+            let engine = crate::core::engine::AudioEngine::start_with(
+                &Song::new(),
+                Box::new(CaptureBackend(slot.clone(), EXPORT_SAMPLE_RATE)),
+                EXPORT_SAMPLE_RATE,
+                String::new(),
+            )
+            .expect("capture engine");
+            let mut live = App::with(song, engine);
+            live.resync();
+            live.send(RtCommand::Seek { beats: 0.0 });
+            live.send(RtCommand::SetLooping { looping: false });
+            live.send(RtCommand::Play);
+
+            let dir = TempDir::new();
+            app.export_audio(dir.arg("out.wav"));
+            let exported = wav::decode(&dir.file("out.wav"), usize::MAX).expect("decode export");
+
+            let mut render = slot.lock().unwrap().take().expect("render fn");
+            let mut heard = Vec::new();
+            let mut buffer = [0.0f32; 1024];
+            while heard.len() < exported.frames.len() * 2 {
+                render(&mut buffer);
+                heard.extend_from_slice(&buffer);
+            }
+            let heard_mono: Vec<f32> = heard.chunks(2).map(|f| (f[0] + f[1]) * 0.5).collect();
+            let worst = heard_mono
+                .iter()
+                .zip(&exported.frames)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(worst < 0.001, "{kind:?}: live and export differ by {worst}");
+        }
+    }
+
+    #[test]
+    fn missing_samples_are_auto_relinked_from_project_dir_and_recoverable_via_events() {
+        let dir = TempDir::new();
+        let samples_dir = dir.file("Samples");
+        std::fs::create_dir_all(&samples_dir).expect("create samples dir");
+        let moved_kick = samples_dir.join("kick.wav");
+        let relocated_dir = dir.file("MovedLibrary");
+        std::fs::create_dir_all(&relocated_dir).expect("create relocated dir");
+        let moved_snare = relocated_dir.join("snare.wav");
+        let tone: Vec<f32> = (0..4410).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
+        wav::encode_pcm16(&moved_kick, &tone, 1, 44_100).expect("write kick");
+        wav::encode_pcm16(&moved_snare, &tone, 1, 44_100).expect("write snare");
+
+        let mut song = Song::new();
+        song.tracks[0].kind = crate::models::TrackKind::Audio;
+        song.tracks[0].insert_block(crate::models::Block::new(
+            "kick",
+            crate::models::TrackKind::Audio,
+            0.0,
+            1.0,
+            "/old/machine/OtherFolder/kick.wav",
+        ));
+        song.tracks[0].insert_block(crate::models::Block::new(
+            "snare",
+            crate::models::TrackKind::Audio,
+            1.0,
+            1.0,
+            "/old/machine/Drums/snare.wav",
+        ));
+        let project_path = dir.file("beat.cassette");
+        std::fs::write(&project_path, serde_json::to_string(&song).unwrap()).unwrap();
+
+        let mut app = headless_app();
+        app.load_project(Some(project_path.to_string_lossy().into_owned()));
+
+        assert_eq!(app.missing_samples(), vec!["/old/machine/Drums/snare.wav"]);
+        assert_eq!(
+            app.song.tracks[0].blocks[0].source,
+            moved_kick.to_string_lossy()
+        );
+        assert!(
+            app.status.contains("relinked 1 sample(s)"),
+            "{}",
+            app.status
+        );
+
+        app.submit(crate::events::Event::SearchMissingSamples {
+            folder: relocated_dir.to_string_lossy().into_owned(),
+        });
+        assert!(app.missing_samples().is_empty());
+        assert_eq!(
+            app.song.tracks[0].blocks[1].source,
+            moved_snare.to_string_lossy()
+        );
+        assert!(app.edit_revision > app.saved_revision);
+
+        let alt_snare = relocated_dir.join("snare_alt.wav");
+        wav::encode_pcm16(&alt_snare, &tone, 1, 44_100).expect("write alt snare");
+        app.submit(crate::events::Event::RelinkSample {
+            old_path: moved_snare.to_string_lossy().into_owned(),
+            new_path: alt_snare.to_string_lossy().into_owned(),
+        });
+        assert_eq!(
+            app.song.tracks[0].blocks[1].source,
+            alt_snare.to_string_lossy()
+        );
     }
 }

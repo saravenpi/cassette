@@ -214,6 +214,7 @@ export interface UiState {
 	masterVolume?: number;
 	masterLevel?: number;
 	masterEffects?: EffectView[];
+	missingSamples?: string[];
 }
 
 /** One audio file as a block draws it: its peaks and its length in seconds. */
@@ -380,6 +381,8 @@ export type EngineEvent =
 	| { exportAudio: { path: string | null } }
 	| { exportProject: { path: string | null } }
 	| { loadProject: { path: string | null } }
+	| { relinkSample: { oldPath: string; newPath: string } }
+	| { searchMissingSamples: { folder: string } }
 	| { consolidateBlocks: { blocks: TrackBlock[] } }
 	| 'undo'
 	| 'redo'

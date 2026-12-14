@@ -108,8 +108,11 @@ impl App {
 
     fn ensure_loaded(&mut self, path: &str) -> Result<Loaded, String> {
         if let Some(&slot) = self.samples.get(path) {
-            let rate = wav::sample_rate(Path::new(path))
-                .map_err(|error| format!("cannot read {path}: {error:#}"))?;
+            let rate = match self.sample_rates.get(&slot).copied() {
+                Some(rate) => rate,
+                None => wav::sample_rate(Path::new(path))
+                    .map_err(|error| format!("cannot read {path}: {error:#}"))?,
+            };
             let frames = self
                 .loaded_samples
                 .get(&slot)
@@ -145,6 +148,7 @@ impl App {
             ));
         }
         self.loaded_samples.insert(slot, frames);
+        self.sample_rates.insert(slot, rate);
         self.samples.insert(path.to_string(), slot);
         Ok(Loaded {
             slot,
@@ -202,12 +206,219 @@ impl App {
         for (path, slot) in to_remove {
             self.samples.remove(&path);
             self.loaded_samples.remove(&slot);
+            self.sample_rates.remove(&slot);
             self.slots.release(slot);
             if let Some(producer) = self.producer.as_mut() {
                 let _ = producer.push(SampleMsg::Free { slot });
             }
         }
     }
+
+    pub(crate) fn missing_samples(&self) -> Vec<String> {
+        let mut missing: Vec<String> = self
+            .song
+            .tracks
+            .iter()
+            .flat_map(|t| t.blocks.iter())
+            .filter(|b| !b.source.is_empty() && !self.samples.contains_key(&b.source))
+            .map(|b| b.source.clone())
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        missing
+    }
+
+    pub(crate) fn replace_sample_source(&mut self, old_path: &str, new_path: &str) -> bool {
+        let mut changed = false;
+        for track in &mut self.song.tracks {
+            for block in &mut track.blocks {
+                if block.source == old_path {
+                    block.source = new_path.to_string();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn relink_sample(&mut self, old_path: &str, new_path: &str) {
+        if self.load_sample_source(new_path).is_none() {
+            self.status = format!("cannot load {new_path}");
+            return;
+        }
+        if !self.replace_sample_source(old_path, new_path) {
+            self.garbage_collect_samples();
+            self.status = format!("no blocks reference {}", file_label(old_path));
+            return;
+        }
+        self.garbage_collect_samples();
+        self.repush_lanes();
+        self.status = format!(
+            "relinked {} -> {}",
+            file_label(old_path),
+            file_label(new_path)
+        );
+    }
+
+    pub(crate) fn search_missing_samples(&mut self, folder: &str) {
+        let missing = self.missing_samples();
+        if missing.is_empty() {
+            self.status = "no missing samples to recover".into();
+            return;
+        }
+        let root = Path::new(folder);
+        if !root.is_dir() {
+            self.status = format!("folder not found: {folder}");
+            return;
+        }
+        let mut index: std::collections::HashMap<String, Vec<std::path::PathBuf>> =
+            std::collections::HashMap::new();
+        collect_audio_files(root, 0, &mut index);
+
+        let mut recovered = 0usize;
+        for old_path in &missing {
+            let Some(candidate) = best_candidate(old_path, &index) else {
+                continue;
+            };
+            let new_path = candidate.to_string_lossy().into_owned();
+            if self.load_sample_source(&new_path).is_some()
+                && self.replace_sample_source(old_path, &new_path)
+            {
+                recovered += 1;
+            }
+        }
+        if recovered > 0 {
+            self.garbage_collect_samples();
+            self.repush_lanes();
+            self.status = format!(
+                "recovered {recovered} of {} missing sample(s)",
+                missing.len()
+            );
+        } else {
+            self.status = format!("no matching samples found in {folder}");
+        }
+    }
+
+    pub(super) fn try_auto_relink(&self, project_dir: &Path, old_path: &str) -> Option<String> {
+        let old = Path::new(old_path);
+        let file_name = old.file_name()?;
+        let mut candidates = vec![
+            project_dir.join(file_name),
+            project_dir.join("Samples").join(file_name),
+            project_dir.join("samples").join(file_name),
+        ];
+        let parts: Vec<_> = old
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        for depth in [2usize, 3] {
+            if parts.len() >= depth {
+                let mut rel = project_dir.to_path_buf();
+                for part in &parts[parts.len() - depth..] {
+                    rel.push(part);
+                }
+                candidates.push(rel);
+            }
+        }
+        candidates
+            .into_iter()
+            .find(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+}
+
+fn file_label(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
+}
+
+fn is_audio_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "wav"
+            | "mp3"
+            | "flac"
+            | "m4a"
+            | "aac"
+            | "ogg"
+            | "oga"
+            | "opus"
+            | "aiff"
+            | "aif"
+            | "caf"
+            | "alac"
+            | "wma"
+    )
+}
+
+fn collect_audio_files(
+    dir: &Path,
+    depth: usize,
+    index: &mut std::collections::HashMap<String, Vec<std::path::PathBuf>>,
+) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') || name_str == "node_modules" || name_str == "target" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_audio_files(&path, depth + 1, index);
+        } else if path.is_file() && is_audio_path(&path) {
+            index
+                .entry(name_str.to_ascii_lowercase())
+                .or_default()
+                .push(path);
+        }
+    }
+}
+
+fn best_candidate<'a>(
+    old_path: &str,
+    index: &'a std::collections::HashMap<String, Vec<std::path::PathBuf>>,
+) -> Option<&'a std::path::PathBuf> {
+    let old = Path::new(old_path);
+    let exact_name = old.file_name()?.to_string_lossy();
+    let lower_name = exact_name.to_ascii_lowercase();
+    let candidates = index.get(&lower_name)?;
+    let old_parent = old
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_ascii_lowercase());
+
+    let same_parent = |p: &&std::path::PathBuf| {
+        old_parent.as_ref().is_some_and(|want| {
+            p.parent()
+                .and_then(|par| par.file_name())
+                .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase() == *want)
+        })
+    };
+    let same_case = |p: &&std::path::PathBuf| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy() == exact_name)
+    };
+
+    candidates
+        .iter()
+        .find(|p| same_case(p) && same_parent(p))
+        .or_else(|| candidates.iter().find(|p| same_case(p)))
+        .or_else(|| candidates.iter().find(|p| same_parent(p)))
+        .or_else(|| candidates.first())
 }
 
 struct Loaded {
