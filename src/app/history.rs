@@ -164,7 +164,9 @@ fn kind(event: &Event, cursor_track: usize, recording: bool) -> Kind {
         Event::EditNotes { track, block, .. } => Kind::Stream(Gesture::EditNotes(*track, *block)),
         Event::SetTrackMix { track, .. } => Kind::Stream(Gesture::Mix(*track)),
         Event::SetInstrument { track, .. } => Kind::Stream(Gesture::Instrument(*track)),
-        Event::SetInstrumentTone { track, .. } => Kind::Stream(Gesture::InstrumentTone(*track)),
+        Event::SetInstrumentTone { track, .. } | Event::SetInstrumentSynth { track, .. } => {
+            Kind::Stream(Gesture::InstrumentTone(*track))
+        }
         Event::SetTrackArp { track, .. } => Kind::Stream(Gesture::Arp(*track)),
         Event::SetMasterVolume { .. } => Kind::Stream(Gesture::MasterVolume),
         Event::VolumeDelta(_) => Kind::Stream(Gesture::Volume(cursor_track)),

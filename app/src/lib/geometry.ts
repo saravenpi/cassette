@@ -124,7 +124,7 @@ export function meterPercent(level: number): number {
 
 /** Whether a linear level has reached full scale and clips. */
 export function meterClips(level: number): boolean {
-	return level >= 0.99;
+	return level > 1.001;
 }
 
 /** Where `value` sits between `min` and `max`, as a CSS percentage for a slider's fill. */

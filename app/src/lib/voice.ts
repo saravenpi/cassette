@@ -4,13 +4,19 @@
  * `src/core/synth.rs`, and the helpers that hold a live scope still.
  */
 
-import type { TrackView } from './wire';
+import type { FilterMode, TrackView } from './wire';
 
 /** The instrument settings that shape the oscillator. */
 export type VoiceParams = Pick<
 	TrackView,
 	'waveform' | 'unison' | 'detune' | 'sub' | 'cutoff' | 'resonance' | 'fmRatio' | 'fmIndex'
->;
+> &
+	Partial<
+		Pick<
+			TrackView,
+			'pulseWidth' | 'filterMode' | 'osc2Waveform' | 'osc2Octave' | 'osc2Detune' | 'osc2Level'
+		>
+	>;
 
 /** Pitch the static shape is drawn at, so the filter cutoff reads against a real note. */
 const REFERENCE_HZ = 220;
@@ -38,8 +44,12 @@ function noiseSource(seed: number): () => number {
 	};
 }
 
-/** One waveform sample at `phase` in [0, 1), as the engine's `waveform` computes it. */
-function oscillator(shape: string, phase: number, noise: () => number): number {
+function oscillator(
+	shape: string,
+	phase: number,
+	noise: () => number,
+	pulseWidth = 0.25
+): number {
 	switch (shape) {
 		case 'square':
 			return phase < 0.5 ? 1 : -1;
@@ -48,7 +58,7 @@ function oscillator(shape: string, phase: number, noise: () => number): number {
 		case 'triangle':
 			return phase < 0.5 ? 4 * phase - 1 : 3 - 4 * phase;
 		case 'pulse':
-			return phase < 0.25 ? 1 : -1;
+			return phase < pulseWidth ? 1 : -1;
 		case 'noise':
 			return noise();
 		default:
@@ -56,8 +66,12 @@ function oscillator(shape: string, phase: number, noise: () => number): number {
 	}
 }
 
-/** The engine's resonant low-pass (a TPT state-variable filter) at one sample rate. */
-function lowPass(cutoff: number, resonance: number, sampleRate: number): (input: number) => number {
+function svfFilter(
+	cutoff: number,
+	resonance: number,
+	mode: FilterMode,
+	sampleRate: number
+): (input: number) => number {
 	const hz = clamp(clamp(cutoff, 20, OPEN_CUTOFF), 20, sampleRate * 0.49);
 	const g = Math.tan((Math.PI * hz) / sampleRate);
 	const k = 2 * (1 - clamp(resonance, 0, 1) * 0.98);
@@ -70,6 +84,8 @@ function lowPass(cutoff: number, resonance: number, sampleRate: number): (input:
 		const lp = g * bp + s2;
 		s1 = 2 * bp - s1;
 		s2 = 2 * lp - s2;
+		if (mode === 'highPass') return hp;
+		if (mode === 'bandPass') return bp;
 		return lp;
 	};
 }
@@ -97,6 +113,7 @@ export function peakOf(values: number[]): number {
 export function voiceShape(voice: VoiceParams, points = 256): number[] {
 	const count = Math.max(2, Math.round(points));
 	const shape = voice.waveform.toLowerCase();
+	const pulseWidth = clamp(voice.pulseWidth ?? 0.25, 0.05, 0.95);
 	const sub = clamp(voice.sub, 0, 1);
 	const cycles = sub > 0 ? 2 : 1;
 	const perCycle = count / cycles;
@@ -108,9 +125,16 @@ export function voiceShape(voice: VoiceParams, points = 256): number[] {
 	);
 	const fmIndex = clamp(voice.fmIndex, 0, 10);
 	const fmRatio = clamp(voice.fmRatio, 0.01, 32);
+	const osc2Level = clamp(voice.osc2Level ?? 0, 0, 1);
+	const osc2Shape = (voice.osc2Waveform ?? 'sine').toLowerCase();
+	const osc2Ratio =
+		2 **
+		(clamp(Math.round(voice.osc2Octave ?? 0), -3, 3) +
+			clamp(voice.osc2Detune ?? 0, -50, 50) / 1200);
+	const filterMode = voice.filterMode ?? 'lowPass';
 	const filter =
-		voice.cutoff < OPEN_CUTOFF
-			? lowPass(voice.cutoff, voice.resonance, REFERENCE_HZ * perCycle)
+		filterMode !== 'lowPass' || voice.cutoff < OPEN_CUTOFF
+			? svfFilter(voice.cutoff, voice.resonance, filterMode, REFERENCE_HZ * perCycle)
 			: null;
 	const warmup = filter ? count * 2 : 0;
 	const noise = noiseSource(NOISE_SEED);
@@ -121,9 +145,13 @@ export function voiceShape(voice: VoiceParams, points = 256): number[] {
 		let sum = 0;
 		for (let i = 0; i < copies; i += 1) {
 			const phase = (i / copies + t * ratios[i] + bend) % 1;
-			sum += oscillator(shape, phase < 0 ? phase + 1 : phase, noise);
+			sum += oscillator(shape, phase < 0 ? phase + 1 : phase, noise, pulseWidth);
 		}
 		let value = copies > 1 ? sum / Math.sqrt(copies) : sum;
+		if (osc2Level > 0) {
+			const p2 = (t * osc2Ratio + bend) % 1;
+			value += osc2Level * oscillator(osc2Shape, p2 < 0 ? p2 + 1 : p2, noise, pulseWidth);
+		}
 		if (sub > 0) value += sub * Math.sin(t * Math.PI);
 		if (filter) value = filter(value);
 		if (n >= warmup) values.push(value);
@@ -140,7 +168,9 @@ export function triggerWindow(frames: number[], length: number): number[] {
 	const span = Math.min(length, frames.length);
 	const last = frames.length - span;
 	for (let i = 1; i <= last; i += 1) {
-		if (frames[i - 1] <= 0 && frames[i] > 0) return frames.slice(i, i + span);
+		if (frames[i - 1] <= 0 && frames[i] > 0 && (i + 1 >= frames.length || frames[i + 1] >= frames[i - 1])) {
+			return frames.slice(i, i + span);
+		}
 	}
 	return frames.slice(last);
 }
@@ -149,6 +179,16 @@ export function triggerWindow(frames: number[], length: number): number[] {
 export function wavePoints(values: number[], width: number, height: number): string {
 	const step = values.length > 1 ? width / (values.length - 1) : 0;
 	const middle = height / 2;
-	const reach = middle * 0.9;
+	const reach = middle * 0.8;
 	return values.map((value, i) => `${i * step},${middle - clamp(value, -1, 1) * reach}`).join(' ');
+}
+
+/** SVG path data filling the area between `values` and the centre line. */
+export function waveAreaPath(values: number[], width: number, height: number): string {
+	if (values.length < 2) return '';
+	const step = width / (values.length - 1);
+	const middle = height / 2;
+	const reach = middle * 0.8;
+	const pts = values.map((value, i) => `L${i * step},${middle - clamp(value, -1, 1) * reach}`).join(' ');
+	return `M0,${middle} ${pts} L${width},${middle} Z`;
 }

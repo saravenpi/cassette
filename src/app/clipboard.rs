@@ -2,7 +2,6 @@
 //! duplicating a range of tracks and beats.
 
 use super::App;
-use crate::core::MAX_BLOCKS;
 use crate::events::BeatRange;
 use crate::models::{Block, Song, Track};
 
@@ -226,9 +225,6 @@ impl App {
             }
 
             for block_template in lane_blocks {
-                if self.song.tracks[target_track].blocks.len() >= MAX_BLOCKS {
-                    break;
-                }
                 let mut block = block_template;
                 block.start_beats += start_beats;
                 block.name = self.song.tracks[target_track].next_name();
@@ -298,9 +294,6 @@ impl App {
                 .retain(|b| b.end_beats() <= paste_start || b.start_beats >= paste_end);
 
             for block_template in lane_blocks {
-                if self.song.tracks[target_track].blocks.len() >= MAX_BLOCKS {
-                    break;
-                }
                 let mut block = block_template;
                 block.start_beats += paste_start;
                 block.name = self.song.tracks[target_track].next_name();

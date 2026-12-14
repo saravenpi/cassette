@@ -668,6 +668,7 @@
 		flex: 1;
 		min-width: 0;
 		overflow: auto;
+		overflow-anchor: none;
 		background: var(--bg);
 	}
 

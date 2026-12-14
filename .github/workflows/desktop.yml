@@ -168,13 +168,13 @@ jobs:
           merge-multiple: true
 
       - name: Test the manifest builder
-        run: bun test scripts
+        run: bun test ./.github/scripts
 
       - name: Build latest.json
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          bun run scripts/latest-json.ts \
+          bun run .github/scripts/latest-json.ts \
             --tag "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --dir out \

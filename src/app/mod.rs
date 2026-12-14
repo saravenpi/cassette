@@ -42,7 +42,7 @@ use crate::models::{Instrument, Song};
 use crate::ui::view::{BlockView, Cursor, EffectSpecView, EffectView, TrackView, UiState};
 
 use history::History;
-use tracks::VoiceEdit;
+use tracks::{SynthEdit, VoiceEdit};
 use transport::{HeldNote, Take};
 
 /// Beats in one bar, so the ruler and the grid agree.
@@ -432,6 +432,43 @@ impl App {
             Event::SetInstrumentWaveform { track, waveform } => {
                 self.set_instrument_waveform(track, waveform)
             }
+            Event::SetInstrumentSynth {
+                track,
+                unison,
+                unison_spread,
+                filter_mode,
+                filter_env,
+                fm_ratio,
+                fm_index,
+                pulse_width,
+                glide,
+                osc2_waveform,
+                osc2_octave,
+                osc2_detune,
+                osc2_level,
+                lfo_rate,
+                lfo_depth,
+                lfo_target,
+            } => self.set_instrument_synth(
+                track,
+                SynthEdit {
+                    unison,
+                    unison_spread,
+                    filter_mode,
+                    filter_env,
+                    fm_ratio,
+                    fm_index,
+                    pulse_width,
+                    glide,
+                    osc2_waveform,
+                    osc2_octave,
+                    osc2_detune,
+                    osc2_level,
+                    lfo_rate,
+                    lfo_depth,
+                    lfo_target,
+                },
+            ),
             Event::SetTrackArp { track, arp } => self.set_track_arp(track, arp),
             Event::AddEffect { track, kind, index } => self.add_effect(track, kind, index),
             Event::PasteEffect {
@@ -583,6 +620,18 @@ impl App {
                 unison: track.instrument.unison,
                 fm_ratio: track.instrument.fm_ratio,
                 fm_index: track.instrument.fm_index,
+                filter_mode: track.instrument.filter_mode,
+                filter_env: track.instrument.filter_env,
+                pulse_width: track.instrument.pulse_width,
+                unison_spread: track.instrument.unison_spread,
+                glide: track.instrument.glide,
+                osc2_waveform: track.instrument.osc2_waveform.name().to_string(),
+                osc2_octave: track.instrument.osc2_octave,
+                osc2_detune: track.instrument.osc2_detune,
+                osc2_level: track.instrument.osc2_level,
+                lfo_rate: track.instrument.lfo_rate,
+                lfo_depth: track.instrument.lfo_depth,
+                lfo_target: track.instrument.lfo_target,
                 name: track.name.clone(),
                 kind: track.kind,
                 preset: Instrument {

@@ -11,7 +11,6 @@ use std::collections::BTreeSet;
 
 use super::App;
 use super::clipboard::Clipboard;
-use crate::core::MAX_BLOCKS;
 use crate::events::Event;
 use crate::ui::view::Cursor;
 
@@ -254,10 +253,6 @@ impl App {
             return;
         }
         let (start_beats, end_beats) = self.group_span(&picked);
-        if let Some(track) = self.overfull_track(&picked, false, |&(track, _)| Some(track)) {
-            self.status = format!("track {} is already at {MAX_BLOCKS} blocks", track + 1);
-            return;
-        }
         let offset = end_beats - start_beats;
         let mut placed = Vec::with_capacity(picked.len());
         for &(track, block) in &picked {
@@ -302,12 +297,6 @@ impl App {
                 return;
             }
         }
-        if delta_tracks != 0
-            && let Some(track) = self.overfull_track(&picked, true, |&(track, _)| target(track))
-        {
-            self.status = format!("track {} is already at {MAX_BLOCKS} blocks", track + 1);
-            return;
-        }
         if delta_beats == 0.0 && delta_tracks == 0 {
             return;
         }
@@ -344,29 +333,6 @@ impl App {
                 (start.min(entry.start_beats), end.max(entry.end_beats()))
             },
         )
-    }
-
-    /// The first track that would pass [`MAX_BLOCKS`] once every picked block
-    /// lands on the track `lands` names for it, net of the picked blocks
-    /// `leaving` their own tracks.
-    fn overfull_track(
-        &self,
-        picked: &[BlockRef],
-        leaving: bool,
-        lands: impl Fn(&BlockRef) -> Option<usize>,
-    ) -> Option<usize> {
-        let mut counts: Vec<usize> = self.song.tracks.iter().map(|t| t.blocks.len()).collect();
-        if leaving {
-            for &(track, _) in picked {
-                counts[track] -= 1;
-            }
-        }
-        for entry in picked {
-            if let Some(track) = lands(entry) {
-                counts[track] += 1;
-            }
-        }
-        counts.iter().position(|&count| count > MAX_BLOCKS)
     }
 
     /// Push the mirror of every track a group of blocks touches, once each.

@@ -8,6 +8,10 @@ export type TrackKind = 'midi' | 'audio';
 /** The oscillator shapes the engine knows, as it serializes them. */
 export type OscillatorShape = 'sine' | 'square' | 'saw' | 'triangle' | 'pulse' | 'noise';
 
+export type FilterMode = 'lowPass' | 'highPass' | 'bandPass';
+
+export type LfoTarget = 'off' | 'pitch' | 'cutoff' | 'pwm';
+
 /** Sentinel track index representing the master bus. */
 export const MASTER_TRACK = 999;
 
@@ -143,6 +147,18 @@ export interface TrackView {
 	unison: number;
 	fmRatio: number;
 	fmIndex: number;
+	filterMode?: FilterMode;
+	filterEnv?: number;
+	pulseWidth?: number;
+	unisonSpread?: number;
+	glide?: number;
+	osc2Waveform?: string;
+	osc2Octave?: number;
+	osc2Detune?: number;
+	osc2Level?: number;
+	lfoRate?: number;
+	lfoDepth?: number;
+	lfoTarget?: LfoTarget;
 }
 
 /** A rectangle of the arrangement: a run of tracks and a span of beats. */
@@ -359,6 +375,26 @@ export type EngineEvent =
 	| { setInstrumentEnabled: { track: number; enabled: boolean } }
 	| { setInstrumentTone: { track: number; cutoff: number; resonance: number; detune: number; sub: number } }
 	| { setInstrumentWaveform: { track: number; waveform: OscillatorShape } }
+	| {
+			setInstrumentSynth: {
+				track: number;
+				unison: number;
+				unisonSpread: number;
+				filterMode: FilterMode;
+				filterEnv: number;
+				fmRatio: number;
+				fmIndex: number;
+				pulseWidth: number;
+				glide: number;
+				osc2Waveform: OscillatorShape;
+				osc2Octave: number;
+				osc2Detune: number;
+				osc2Level: number;
+				lfoRate: number;
+				lfoDepth: number;
+				lfoTarget: LfoTarget;
+			};
+	  }
 	| { setTrackArp: { track: number; arp: ArpView } }
 	| { addEffect: { track: number; kind: EffectKind; index: number | null } }
 	| {

@@ -573,11 +573,13 @@ mod tests {
 
     #[test]
     fn the_repo_sample_decodes() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cassette-mix.wav");
-        if !path.exists() {
-            return;
-        }
-        let sample = decode(&path, 96_000).expect("the repo sample should decode");
+        let path = std::env::temp_dir().join("cassette_test_sample_decodes.wav");
+        let frames: Vec<f32> = (0..200_000)
+            .map(|i| ((i as f32) * 0.01).sin() * 0.5)
+            .collect();
+        encode_pcm16(&path, &frames, 2, 44_100).expect("encoding should succeed");
+        let sample = decode(&path, 96_000).expect("the generated sample should decode");
+        let _ = std::fs::remove_file(&path);
         assert_eq!(sample.source_channels, 2);
         assert_eq!(sample.sample_rate, 44_100);
         assert_eq!(sample.frames.len(), 96_000);

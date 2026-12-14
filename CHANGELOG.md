@@ -663,3 +663,23 @@ Loop points, frame-accurate note starts, and a review pass over v0.9.0.
 - Live playback vs export parity: `RenderCore::new` now applies the song's tempo before initializing effects so tempo-synced delays do not glide from 120 BPM on export, and `App` caches loaded sample rates instead of re-decoding files on export.
 - Block drag-and-drop across tracks: removed premature pointer capture cancellation when moving a clip off its home lane, deferred single-block `placeBlock` flushes until pointer release to eliminate mid-drag lag and index-sorting races, and allowed dropping or pasting onto empty tracks of the other kind.
 - Block copy and paste: clicking a block or timeline lane clears any stale effect selection, and pasting uses the clicked timeline beat (advancing on repeated pastes) or right after the selected block instead of overwriting beat 0.
+
+## [0.26.0] - 2026-12-14
+
+### Added
+
+- Polyphonic synthesizer controls: dual oscillator (Osc B waveform, octave, detune, level), adjustable pulse width, filter mode (LP/HP/BP) with exposed filter envelope, stereo unison spread, unison voice count, FM ratio/index, portamento glide, and per-voice LFO (rate, depth, pitch/cutoff/PWM target).
+- EQ Eight precision controls: Shift-drag fine-tuning (`0.15x`), mouse-wheel Q adjustment, double-click node reset, editable numeric Freq/Gain/Q readouts, and a live Goertzel spectrum fed from the engine scope.
+- Unbounded blocks and notes per track: `RenderCore` now swaps `Option<Arc<[T]>>` mirrors lock-free with zero audio-thread allocations, removing the 64-block and 2048-note caps.
+- Nix flake (`flake.nix`, `.envrc`) with `nix run .#<task>` apps and `filet` v1.5.0 config + git hooks replacing `mise.toml`.
+
+### Fixed
+
+- Copy/paste while playing now pastes right after the selected block when no explicit insert beat is set instead of chasing the moving playhead, and moving an open MIDI block to another track keeps the Piano Roll open.
+- Added `overflow-anchor: none` to timeline and piano roll scrollers to prevent unexpected scroll jumps.
+- Track and master meters preserve peaks above `0 dBFS` and only show the red clipping indicator for true overs (`> 1.001`) instead of firing on clean normalized `0 dBFS` audio.
+- Fixed oscillator waveform SVG overflow and container sizing in the voice editor.
+
+### Changed
+
+- Cleaned up the repository root: removed `mise.toml`, `PLAN.md`, `ROADMAP.md`, `cassette-mix.wav`, `docs/`, and root `scripts/` (moved release manifest script to `.github/scripts/`).

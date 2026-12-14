@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::models::instrument::{FilterMode, LfoTarget};
 use crate::models::{Arp, EffectKind, LoopRegion, Note, ParamUnit, TrackKind};
 
 /// Session cursor: which block of which track is selected. A block index equal
@@ -154,6 +155,30 @@ pub struct TrackView {
     pub fm_ratio: f32,
     /// FM modulation index; `0` turns FM off.
     pub fm_index: f32,
+    /// Filter mode (low-pass, high-pass, or band-pass).
+    pub filter_mode: FilterMode,
+    /// Filter envelope depth in octaves, `0..=8`.
+    pub filter_env: f32,
+    /// Pulse wave duty cycle, `0.05..=0.95`.
+    pub pulse_width: f32,
+    /// Unison stereo spread, `0..=1`.
+    pub unison_spread: f32,
+    /// Portamento time in seconds, `0..=1`.
+    pub glide: f32,
+    /// Second oscillator waveform name.
+    pub osc2_waveform: String,
+    /// Second oscillator octave offset, `-3..=3`.
+    pub osc2_octave: i32,
+    /// Second oscillator fine detune in cents, `-50..=50`.
+    pub osc2_detune: f32,
+    /// Second oscillator mix level, `0..=1`.
+    pub osc2_level: f32,
+    /// LFO frequency in Hz, `0.1..=20.0`.
+    pub lfo_rate: f32,
+    /// LFO depth, `0..=1`.
+    pub lfo_depth: f32,
+    /// LFO destination.
+    pub lfo_target: LfoTarget,
 }
 
 /// What the clipboard holds, so the interface can offer Paste.
@@ -302,6 +327,18 @@ mod tests {
             unison: 1,
             fm_ratio: 1.0,
             fm_index: 0.0,
+            filter_mode: FilterMode::LowPass,
+            filter_env: 0.0,
+            pulse_width: 0.25,
+            unison_spread: 0.0,
+            glide: 0.0,
+            osc2_waveform: "Sine".into(),
+            osc2_octave: 0,
+            osc2_detune: 0.0,
+            osc2_level: 0.0,
+            lfo_rate: 2.0,
+            lfo_depth: 0.0,
+            lfo_target: LfoTarget::Off,
         }
     }
 

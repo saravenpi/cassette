@@ -20,9 +20,14 @@ if (typeof (globalThis as Record<string, unknown>).$state === 'undefined') {
 		raw: <T>(value: T) => value
 	});
 }
+if (typeof (globalThis as Record<string, unknown>).$derived === 'undefined') {
+	(globalThis as Record<string, unknown>).$derived = <T>(fn: () => T) => fn();
+}
 
 const { AudioRecorder, encodeWav } = await import('./audioRecording.svelte');
 const { DragController } = await import('./drag.svelte');
+const { meterClips } = await import('./geometry');
+const { session } = await import('./session.svelte');
 
 describe('encodeWav', () => {
 	test('produces a blob with audio/wav type', () => {
@@ -380,5 +385,84 @@ describe('DragController block mismatch guard', () => {
 			configurable: true,
 			writable: true
 		});
+	});
+});
+
+describe('meterClips and session editing guards', () => {
+	test('meterClips only triggers above 1.001', () => {
+		expect(meterClips(0.99)).toBe(false);
+		expect(meterClips(1)).toBe(false);
+		expect(meterClips(1.01)).toBe(true);
+	});
+
+	test('pasteSelection pastes after cursorBlock even when transportPositionBeats is non-zero', () => {
+		const dispatched: unknown[] = [];
+		const origDispatch = session.dispatch;
+		const origSnapshot = session.snapshot;
+		const origInsertBeat = session.insertBeat;
+		const origSelectedTrack = session.selectedTrack;
+		session.dispatch = (ev: unknown) => {
+			dispatched.push(ev);
+		};
+		session.insertBeat = null;
+		session.selectedTrack = 0;
+		session.snapshot = {
+			transportPositionBeats: 12.5,
+			cursor: { track: 0, block: 0 },
+			clipboard: { lengthBeats: 4 },
+			tracks: [
+				{
+					name: 'Track 1',
+					kind: 'midi',
+					blocks: [{ name: 'Clip', kind: 'midi', startBeats: 2, lengthBeats: 4 }]
+				}
+			]
+		} as any;
+
+		try {
+			session.pasteSelection();
+			expect(dispatched).toEqual([{ pasteRange: { track: 0, startBeats: 6 } }]);
+		} finally {
+			session.dispatch = origDispatch;
+			session.snapshot = origSnapshot;
+			session.insertBeat = origInsertBeat;
+			session.selectedTrack = origSelectedTrack;
+		}
+	});
+
+	test('followRoll keeps piano roll open when seated MIDI block moves to another track', () => {
+		const origSnapshot = session.snapshot;
+		const origRoll = session.roll;
+		session.roll = {
+			track: 0,
+			block: 0,
+			name: 'Lead',
+			startBeats: 4,
+			kind: 'midi',
+			serial: 1,
+			seated: true
+		};
+		session.snapshot = {
+			cursor: { track: 1, block: 0 },
+			tracks: [
+				{ name: 'Track 1', kind: 'midi', blocks: [] },
+				{
+					name: 'Track 2',
+					kind: 'midi',
+					blocks: [{ name: 'Lead', kind: 'midi', startBeats: 8, lengthBeats: 4 }]
+				}
+			]
+		} as any;
+
+		try {
+			(session as any).followRoll();
+			expect(session.roll).not.toBeNull();
+			expect(session.roll?.track).toBe(1);
+			expect(session.roll?.block).toBe(0);
+			expect(session.roll?.startBeats).toBe(8);
+		} finally {
+			session.snapshot = origSnapshot;
+			session.roll = origRoll;
+		}
 	});
 });

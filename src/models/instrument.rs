@@ -2,6 +2,61 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Filter response mode for the voice's state-variable filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FilterMode {
+    #[default]
+    LowPass,
+    HighPass,
+    BandPass,
+}
+
+impl FilterMode {
+    pub const ALL: [FilterMode; 3] = [
+        FilterMode::LowPass,
+        FilterMode::HighPass,
+        FilterMode::BandPass,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            FilterMode::LowPass => "LP",
+            FilterMode::HighPass => "HP",
+            FilterMode::BandPass => "BP",
+        }
+    }
+}
+
+/// Modulation target for the per-voice LFO.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LfoTarget {
+    #[default]
+    Off,
+    Pitch,
+    Cutoff,
+    Pwm,
+}
+
+impl LfoTarget {
+    pub const ALL: [LfoTarget; 4] = [
+        LfoTarget::Off,
+        LfoTarget::Pitch,
+        LfoTarget::Cutoff,
+        LfoTarget::Pwm,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            LfoTarget::Off => "Off",
+            LfoTarget::Pitch => "Pitch",
+            LfoTarget::Cutoff => "Cutoff",
+            LfoTarget::Pwm => "PWM",
+        }
+    }
+}
+
 /// The oscillator shape used by a track's voices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -80,6 +135,51 @@ pub struct Instrument {
     pub fm_index: f32,
     /// Whether the instrument sounds. A bypassed instrument is silent.
     pub enabled: bool,
+    /// Filter mode (low-pass, high-pass, or band-pass).
+    #[serde(default)]
+    pub filter_mode: FilterMode,
+    /// Second oscillator waveform.
+    #[serde(default = "default_osc2_waveform")]
+    pub osc2_waveform: Waveform,
+    /// Second oscillator octave offset, `-3..=3`.
+    #[serde(default)]
+    pub osc2_octave: i32,
+    /// Second oscillator fine detune in cents, `-50..=50`.
+    #[serde(default)]
+    pub osc2_detune: f32,
+    /// Second oscillator mix level, `0..=1`; `0` disables Osc B.
+    #[serde(default)]
+    pub osc2_level: f32,
+    /// Pulse wave duty cycle, `0.05..=0.95`; `0.25` matches the classic pulse.
+    #[serde(default = "default_pulse_width")]
+    pub pulse_width: f32,
+    /// Stereo spread of unison voices, `0..=1`; `0` keeps unison mono.
+    #[serde(default)]
+    pub unison_spread: f32,
+    /// Portamento time in seconds, `0..=1`.
+    #[serde(default)]
+    pub glide: f32,
+    /// LFO frequency in Hz, `0.1..=20.0`.
+    #[serde(default = "default_lfo_rate")]
+    pub lfo_rate: f32,
+    /// LFO modulation depth, `0..=1`; `0` turns LFO off.
+    #[serde(default)]
+    pub lfo_depth: f32,
+    /// LFO destination.
+    #[serde(default)]
+    pub lfo_target: LfoTarget,
+}
+
+const fn default_osc2_waveform() -> Waveform {
+    Waveform::Sine
+}
+
+const fn default_pulse_width() -> f32 {
+    0.25
+}
+
+const fn default_lfo_rate() -> f32 {
+    2.0
 }
 
 impl Default for Instrument {
@@ -118,6 +218,17 @@ impl Instrument {
             fm_ratio: 1.0,
             fm_index: 0.0,
             enabled: true,
+            filter_mode: FilterMode::LowPass,
+            osc2_waveform: Waveform::Sine,
+            osc2_octave: 0,
+            osc2_detune: 0.0,
+            osc2_level: 0.0,
+            pulse_width: 0.25,
+            unison_spread: 0.0,
+            glide: 0.0,
+            lfo_rate: 2.0,
+            lfo_depth: 0.0,
+            lfo_target: LfoTarget::Off,
         }
     }
 
@@ -216,6 +327,7 @@ impl Instrument {
                 fm_ratio: 4.0,
                 fm_index: 0.45,
                 enabled: true,
+                ..Self::new(Waveform::Sine, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
             },
             "Snare" => Self {
                 cutoff: 5_000.0,
@@ -247,6 +359,7 @@ impl Instrument {
                 fm_ratio: 1.0,
                 fm_index: 0.0,
                 enabled: true,
+                ..Self::new(Waveform::Sine, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
             },
             "Sub Bass" => Self {
                 waveform: Waveform::Sine,
@@ -267,6 +380,7 @@ impl Instrument {
                 fm_ratio: 1.0,
                 fm_index: 0.0,
                 enabled: true,
+                ..Self::new(Waveform::Sine, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
             },
             "Acid" => Self {
                 waveform: Waveform::Saw,
@@ -287,6 +401,7 @@ impl Instrument {
                 fm_ratio: 1.0,
                 fm_index: 0.0,
                 enabled: true,
+                ..Self::new(Waveform::Sine, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
             },
             "Keys" => Self {
                 waveform: Waveform::Sine,
@@ -307,6 +422,7 @@ impl Instrument {
                 fm_ratio: 1.0,
                 fm_index: 1.8,
                 enabled: true,
+                ..Self::new(Waveform::Sine, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
             },
             "Bell" => Self {
                 waveform: Waveform::Sine,
@@ -327,6 +443,7 @@ impl Instrument {
                 fm_ratio: 3.5,
                 fm_index: 2.5,
                 enabled: true,
+                ..Self::new(Waveform::Sine, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
             },
             "Organ" => Self {
                 waveform: Waveform::Sine,
@@ -347,6 +464,7 @@ impl Instrument {
                 fm_ratio: 2.0,
                 fm_index: 0.4,
                 enabled: true,
+                ..Self::new(Waveform::Sine, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
             },
             "Strings" => Self {
                 waveform: Waveform::Saw,
@@ -367,6 +485,7 @@ impl Instrument {
                 fm_ratio: 1.0,
                 fm_index: 0.0,
                 enabled: true,
+                ..Self::new(Waveform::Sine, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
             },
             "Brass" => Self {
                 waveform: Waveform::Saw,
@@ -387,6 +506,7 @@ impl Instrument {
                 fm_ratio: 1.0,
                 fm_index: 0.0,
                 enabled: true,
+                ..Self::new(Waveform::Sine, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
             },
             "808" => Self {
                 waveform: Waveform::Sine,
@@ -407,6 +527,7 @@ impl Instrument {
                 fm_ratio: 1.0,
                 fm_index: 0.0,
                 enabled: true,
+                ..Self::new(Waveform::Sine, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
             },
             "Tom" => Self {
                 waveform: Waveform::Sine,
@@ -427,6 +548,7 @@ impl Instrument {
                 fm_ratio: 1.0,
                 fm_index: 0.0,
                 enabled: true,
+                ..Self::new(Waveform::Sine, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
             },
             "Clap" => Self {
                 waveform: Waveform::Noise,
@@ -447,6 +569,7 @@ impl Instrument {
                 fm_ratio: 1.0,
                 fm_index: 0.0,
                 enabled: true,
+                ..Self::new(Waveform::Sine, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
             },
             "Rim" => Self {
                 waveform: Waveform::Triangle,
@@ -467,6 +590,7 @@ impl Instrument {
                 fm_ratio: 1.0,
                 fm_index: 0.0,
                 enabled: true,
+                ..Self::new(Waveform::Sine, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
             },
             "Pulse Lead" => Self {
                 unison: 2,
@@ -551,5 +675,28 @@ mod tests {
         for &(name, group_name) in &Instrument::PRESET_GROUPS {
             assert_eq!(Instrument::group(name), group_name);
         }
+    }
+
+    #[test]
+    fn legacy_json_deserializes_with_neutral_defaults() {
+        let legacy = r#"{
+            "waveform": "saw",
+            "attack": 0.01,
+            "decay": 0.2,
+            "sustain": 0.5,
+            "release": 0.3,
+            "gain": 0.6,
+            "octave": -1
+        }"#;
+        let inst: Instrument = serde_json::from_str(legacy).expect("deserialize legacy instrument");
+        assert_eq!(inst.waveform, Waveform::Saw);
+        assert_eq!(inst.filter_mode, FilterMode::LowPass);
+        assert_eq!(inst.osc2_level, 0.0);
+        assert_eq!(inst.pulse_width, 0.25);
+        assert_eq!(inst.unison_spread, 0.0);
+        assert_eq!(inst.glide, 0.0);
+        assert_eq!(inst.lfo_rate, 2.0);
+        assert_eq!(inst.lfo_depth, 0.0);
+        assert_eq!(inst.lfo_target, LfoTarget::Off);
     }
 }

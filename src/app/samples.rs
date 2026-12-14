@@ -11,7 +11,6 @@ use std::sync::Arc;
 use rtrb::Producer;
 
 use super::App;
-use crate::core::MAX_BLOCKS;
 use crate::core::sample::{SampleMsg, Slot};
 use crate::core::wav::{self, Sample};
 use crate::models::{Block, TrackKind};
@@ -48,13 +47,6 @@ impl App {
             return;
         }
         let track_index = track.min(self.song.tracks.len() - 1);
-        if self.song.tracks[track_index].blocks.len() >= MAX_BLOCKS {
-            self.status = format!(
-                "track {} is already at {MAX_BLOCKS} blocks",
-                track_index + 1
-            );
-            return;
-        }
         if !self.samples.contains_key(&path) && self.producer.is_none() {
             self.status = "the audio thread takes no samples".into();
             return;

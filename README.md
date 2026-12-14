@@ -16,18 +16,19 @@ The Rust audio engine handles all timing, synthesis, sample playback, recording,
 
 ## Quick start
 
-[mise](https://mise.jdx.dev) manages the Rust and Bun toolchains and task scripts on Linux, macOS, and Windows:
+[Nix](https://nixos.org) provides the Rust, Bun, and native Tauri toolchains along with flake apps for every project task:
 
 ```bash
-mise install           # install pinned Rust and Bun toolchains
-mise run deps          # install native Tauri system dependencies
-mise run dev           # launch the desktop app with hot reload
-mise run build         # build a release bundle for the current platform
-mise run test          # run all Rust and frontend test suites
-mise run check         # run rustfmt, clippy, and svelte-check
+nix develop            # enter the dev shell (or use direnv)
+nix run .#install      # install frontend dependencies
+nix run .#dev          # launch the desktop app with hot reload
+nix run .#build        # build a release bundle for the current platform
+nix run .#test         # run all Rust and frontend test suites
+nix run .#check        # run rustfmt, clippy, and svelte-check
+nix run .#filet        # run the filet code-quality check
 ```
 
-Without `mise`, install Rust, [Bun](https://bun.sh), and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/):
+Without Nix, install Rust, [Bun](https://bun.sh), and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/):
 
 ```bash
 cd app
@@ -73,7 +74,7 @@ Select output and input devices directly in **Settings -> Audio**. The engine su
 1. **cpal**: Native low-latency device output and input capture.
 2. **ffplay**: Pipes raw `f32` PCM to `ffplay` when compiled without native device headers.
 3. **silent**: Runs transport and meters without hardware output when no audio device is reachable.
-4. **stream**: Streams raw PCM over a loopback TCP port for remote playback over SSH when `CASSETTE_STREAM_PORT` is set (see [`docs/music-over-ssh.md`](./docs/music-over-ssh.md)).
+4. **stream**: Streams raw PCM over a loopback TCP port for remote playback over SSH when `CASSETTE_STREAM_PORT` is set.
 
 ## Project layout
 

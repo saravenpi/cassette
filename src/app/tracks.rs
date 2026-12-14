@@ -8,7 +8,27 @@ use crate::app::effects::TrackShift;
 use crate::core::MAX_TRACKS;
 use crate::core::meter::MeterBank;
 use crate::core::render::RtCommand;
+use crate::models::instrument::{FilterMode, LfoTarget};
 use crate::models::{Arp, Instrument, Track, TrackKind, Waveform};
+
+/// Extended synth parameters carried by `SetInstrumentSynth`.
+pub(crate) struct SynthEdit {
+    pub unison: u8,
+    pub unison_spread: f32,
+    pub filter_mode: FilterMode,
+    pub filter_env: f32,
+    pub fm_ratio: f32,
+    pub fm_index: f32,
+    pub pulse_width: f32,
+    pub glide: f32,
+    pub osc2_waveform: Waveform,
+    pub osc2_octave: i32,
+    pub osc2_detune: f32,
+    pub osc2_level: f32,
+    pub lfo_rate: f32,
+    pub lfo_depth: f32,
+    pub lfo_target: LfoTarget,
+}
 
 /// The voice fields a `SetInstrument` intent carries.
 #[derive(Clone, Copy, Debug)]
@@ -298,6 +318,37 @@ impl App {
             instrument,
         });
         self.status = format!("track {} oscillator {}", track + 1, waveform.name());
+    }
+
+    pub(crate) fn set_instrument_synth(&mut self, track: usize, edit: SynthEdit) {
+        let Some(target) = self.song.tracks.get_mut(track) else {
+            self.status = "no track there to edit".into();
+            return;
+        };
+        let finite = |value: f32, fallback: f32| if value.is_finite() { value } else { fallback };
+        let inst = &mut target.instrument;
+        inst.unison = edit.unison.clamp(1, 7);
+        inst.unison_spread = finite(edit.unison_spread, inst.unison_spread).clamp(0.0, 1.0);
+        inst.filter_mode = edit.filter_mode;
+        inst.filter_env = finite(edit.filter_env, inst.filter_env).clamp(0.0, 8.0);
+        inst.fm_ratio = finite(edit.fm_ratio, inst.fm_ratio).clamp(0.01, 32.0);
+        inst.fm_index = finite(edit.fm_index, inst.fm_index).clamp(0.0, 10.0);
+        inst.pulse_width = finite(edit.pulse_width, inst.pulse_width).clamp(0.05, 0.95);
+        inst.glide = finite(edit.glide, inst.glide).clamp(0.0, 1.0);
+        inst.osc2_waveform = edit.osc2_waveform;
+        inst.osc2_octave = edit.osc2_octave.clamp(-3, 3);
+        inst.osc2_detune = finite(edit.osc2_detune, inst.osc2_detune).clamp(-50.0, 50.0);
+        inst.osc2_level = finite(edit.osc2_level, inst.osc2_level).clamp(0.0, 1.0);
+        inst.lfo_rate = finite(edit.lfo_rate, inst.lfo_rate).clamp(0.1, 20.0);
+        inst.lfo_depth = finite(edit.lfo_depth, inst.lfo_depth).clamp(0.0, 1.0);
+        inst.lfo_target = edit.lfo_target;
+        let instrument = target.instrument;
+        self.send(RtCommand::SetTrackInstrument {
+            track: track as u8,
+            instrument,
+        });
+        self.push_mirror(track);
+        self.status = format!("track {} synth updated", track + 1);
     }
 
     /// Move the track cursor by `delta`, clamped to the song.

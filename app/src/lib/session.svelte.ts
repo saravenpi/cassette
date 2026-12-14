@@ -707,14 +707,13 @@ class Session {
 			startBeats = this.insertBeat;
 			if (clipLen > 0) this.insertBeat += clipLen;
 		} else {
-			const pos = this.snapshot?.transportPositionBeats ?? 0;
 			const cursor = this.snapshot?.cursor;
 			const cursorBlock =
 				cursor !== undefined ? this.snapshot?.tracks[cursor.track]?.blocks[cursor.block] : undefined;
-			if (pos === 0 && cursorBlock !== undefined) {
+			if (cursorBlock !== undefined) {
 				startBeats = cursorBlock.startBeats + cursorBlock.lengthBeats;
 			} else {
-				startBeats = pos;
+				startBeats = this.snapshot?.transportPositionBeats ?? 0;
 			}
 		}
 		this.dispatch({ pasteRange: { track, startBeats } });
@@ -1151,8 +1150,27 @@ class Session {
 		if (roll === null || snapshot === null) return;
 		const onTrack = snapshot.cursor.track === roll.track;
 		if (roll.seated && !onTrack) {
-			this.roll = null;
-			return;
+			const movedBlocks = snapshot.tracks[snapshot.cursor.track]?.blocks ?? [];
+			const movedIndex = locateBlock(
+				movedBlocks,
+				snapshot.cursor.block,
+				roll.name,
+				roll.startBeats,
+				roll.kind ?? 'midi'
+			);
+			const movedView = movedIndex !== null ? movedBlocks[movedIndex] : undefined;
+			if (movedIndex !== null && movedView !== undefined && movedView.name === roll.name) {
+				roll = {
+					...roll,
+					track: snapshot.cursor.track,
+					block: movedIndex,
+					startBeats: movedView.startBeats
+				};
+				this.roll = roll;
+			} else {
+				this.roll = null;
+				return;
+			}
 		}
 		if (!roll.seated && onTrack) {
 			roll = { ...roll, seated: true };

@@ -10,6 +10,7 @@ use crate::core::effects::{EffectHandoff, EffectInstance, TrackEffects};
 use crate::core::meter::LevelMeter;
 use crate::core::sample::{NO_SLOT, SampleMsg, SamplePool, SampleTable, Slot};
 use crate::core::{MAX_TRACKS, MAX_VOICES};
+use crate::models::instrument::{FilterMode, LfoTarget};
 use crate::models::{EffectChain, Instrument, Waveform};
 use crate::utils::frequency::note_to_freq;
 
@@ -65,14 +66,21 @@ struct Voice {
     note: u8,
     velocity: f32,
     base_inc: f32,
+    target_base_inc: f32,
+    glide_coeff: f32,
     phases: [f32; 7],
     phase_incs: [f32; 7],
     sub_phase: f32,
     mod_phase: f32,
+    osc2_phase: f32,
+    osc2_ratio: f32,
+    lfo_phase: f32,
     pitch_shift: f32,
     pitch_decay_coeff: f32,
     s1: f32,
     s2: f32,
+    s1_r: f32,
+    s2_r: f32,
     env: f32,
     gate_left: u32,
 }
@@ -85,14 +93,21 @@ impl Voice {
         note: 0,
         velocity: 0.0,
         base_inc: 0.0,
+        target_base_inc: 0.0,
+        glide_coeff: 0.0,
         phases: [0.0; 7],
         phase_incs: [0.0; 7],
         sub_phase: 0.0,
         mod_phase: 0.0,
+        osc2_phase: 0.0,
+        osc2_ratio: 1.0,
+        lfo_phase: 0.0,
         pitch_shift: 0.0,
         pitch_decay_coeff: 1.0,
         s1: 0.0,
         s2: 0.0,
+        s1_r: 0.0,
+        s2_r: 0.0,
         env: 0.0,
         gate_left: 0,
     };
@@ -101,34 +116,74 @@ impl Voice {
         self.stage == Stage::Idle
     }
 
-    fn start(&mut self, pitch: u8, velocity: u8, instrument: &Instrument, sr: f32, gate: u32) {
-        let freq = note_to_freq(pitch as f32 + instrument.octave as f32 * 12.0);
-        let base_inc = (freq / sr).clamp(0.0, 0.49);
-        self.stage = Stage::Attack;
-        self.note = pitch;
-        self.velocity = velocity as f32 / 127.0;
-        self.base_inc = base_inc;
-        self.env = 0.0;
-        self.gate_left = gate;
-        self.s1 = 0.0;
-        self.s2 = 0.0;
-        self.sub_phase = 0.0;
-        self.mod_phase = 0.0;
-
+    fn apply_unison_incs(&mut self, instrument: &Instrument) {
         let unison = instrument.unison.clamp(1, 7) as usize;
         let detune = instrument.detune.clamp(0.0, 100.0);
         if unison <= 1 || detune <= 0.0 {
-            self.phases[0] = 0.0;
-            self.phase_incs[0] = base_inc;
+            self.phase_incs[0] = self.base_inc;
         } else {
             for i in 0..unison {
                 let t = -0.5 + (i as f32) / (unison - 1) as f32;
                 let cents = t * detune;
                 let ratio = 2.0f32.powf(cents / 1200.0);
-                self.phase_incs[i] = (base_inc * ratio).clamp(0.0, 0.49);
+                self.phase_incs[i] = (self.base_inc * ratio).clamp(0.0, 0.49);
+            }
+        }
+    }
+
+    fn start(
+        &mut self,
+        pitch: u8,
+        velocity: u8,
+        instrument: &Instrument,
+        sr: f32,
+        gate: u32,
+        prev_pitch: Option<u8>,
+    ) {
+        let freq = note_to_freq(pitch as f32 + instrument.octave as f32 * 12.0);
+        let target_inc = (freq / sr).clamp(0.0, 0.49);
+        self.stage = Stage::Attack;
+        self.note = pitch;
+        self.velocity = velocity as f32 / 127.0;
+        self.target_base_inc = target_inc;
+        if instrument.glide > 0.0 {
+            if let Some(prev) = prev_pitch {
+                let start_freq = note_to_freq(prev as f32 + instrument.octave as f32 * 12.0);
+                self.base_inc = (start_freq / sr).clamp(0.0, 0.49);
+                self.glide_coeff = (-1.0 / (sr * instrument.glide.clamp(0.001, 1.0))).exp();
+            } else {
+                self.base_inc = target_inc;
+                self.glide_coeff = 0.0;
+            }
+        } else {
+            self.base_inc = target_inc;
+            self.glide_coeff = 0.0;
+        }
+        self.env = 0.0;
+        self.gate_left = gate;
+        self.s1 = 0.0;
+        self.s2 = 0.0;
+        self.s1_r = 0.0;
+        self.s2_r = 0.0;
+        self.sub_phase = 0.0;
+        self.mod_phase = 0.0;
+        self.osc2_phase = 0.0;
+        self.lfo_phase = 0.0;
+        self.osc2_ratio = 2.0f32.powf(
+            instrument.osc2_octave.clamp(-3, 3) as f32
+                + instrument.osc2_detune.clamp(-50.0, 50.0) / 1200.0,
+        );
+
+        let unison = instrument.unison.clamp(1, 7) as usize;
+        let detune = instrument.detune.clamp(0.0, 100.0);
+        if unison <= 1 || detune <= 0.0 {
+            self.phases[0] = 0.0;
+        } else {
+            for i in 0..unison {
                 self.phases[i] = (i as f32) / (unison as f32);
             }
         }
+        self.apply_unison_incs(instrument);
 
         if instrument.pitch_env > 0.0 {
             self.pitch_shift = instrument.pitch_env.clamp(0.0, 48.0);
@@ -145,20 +200,17 @@ impl Voice {
             return;
         }
         let freq = note_to_freq(self.note as f32 + instrument.octave as f32 * 12.0);
-        let base_inc = (freq / sr).clamp(0.0, 0.49);
-        self.base_inc = base_inc;
-        let unison = instrument.unison.clamp(1, 7) as usize;
-        let detune = instrument.detune.clamp(0.0, 100.0);
-        if unison <= 1 || detune <= 0.0 {
-            self.phase_incs[0] = base_inc;
-        } else {
-            for i in 0..unison {
-                let t = -0.5 + (i as f32) / (unison - 1) as f32;
-                let cents = t * detune;
-                let ratio = 2.0f32.powf(cents / 1200.0);
-                self.phase_incs[i] = (base_inc * ratio).clamp(0.0, 0.49);
-            }
+        let target_inc = (freq / sr).clamp(0.0, 0.49);
+        self.target_base_inc = target_inc;
+        if instrument.glide <= 0.0 {
+            self.base_inc = target_inc;
+            self.glide_coeff = 0.0;
         }
+        self.osc2_ratio = 2.0f32.powf(
+            instrument.osc2_octave.clamp(-3, 3) as f32
+                + instrument.osc2_detune.clamp(-50.0, 50.0) / 1200.0,
+        );
+        self.apply_unison_incs(instrument);
     }
 
     fn next_sample(
@@ -167,9 +219,9 @@ impl Voice {
         rates: &EnvRates,
         sr: f32,
         rng: &mut u32,
-    ) -> (f32, bool) {
+    ) -> (f32, f32, bool) {
         if self.is_idle() {
-            return (0.0, false);
+            return (0.0, 0.0, false);
         }
 
         if self.gate_left != HELD {
@@ -206,13 +258,53 @@ impl Voice {
             Stage::Idle => {}
         }
 
-        let pitch_ratio = if self.pitch_shift > 1e-4 {
+        if self.glide_coeff > 0.0 && (self.base_inc - self.target_base_inc).abs() > 1e-7 {
+            self.base_inc =
+                self.target_base_inc + (self.base_inc - self.target_base_inc) * self.glide_coeff;
+            if (self.base_inc - self.target_base_inc).abs() <= 1e-7 {
+                self.base_inc = self.target_base_inc;
+                self.glide_coeff = 0.0;
+            }
+            self.apply_unison_incs(instrument);
+        }
+
+        let lfo_val = if instrument.lfo_target != LfoTarget::Off && instrument.lfo_depth > 0.0 {
+            let v = (self.lfo_phase * TWO_PI).sin();
+            let inc = (instrument.lfo_rate.clamp(0.1, 20.0) / sr).clamp(0.0, 0.49);
+            self.lfo_phase += inc;
+            if self.lfo_phase >= 1.0 {
+                self.lfo_phase -= 1.0;
+            }
+            v
+        } else {
+            0.0
+        };
+
+        let lfo_depth = instrument.lfo_depth.clamp(0.0, 1.0);
+        let lfo_pitch_ratio = if instrument.lfo_target == LfoTarget::Pitch && lfo_depth > 0.0 {
+            2.0f32.powf((lfo_val * lfo_depth * 2.0) / 12.0)
+        } else {
+            1.0
+        };
+        let lfo_cutoff_oct = if instrument.lfo_target == LfoTarget::Cutoff && lfo_depth > 0.0 {
+            lfo_val * lfo_depth * 3.0
+        } else {
+            0.0
+        };
+        let pw = if instrument.lfo_target == LfoTarget::Pwm && lfo_depth > 0.0 {
+            (instrument.pulse_width + lfo_val * lfo_depth * 0.4).clamp(0.05, 0.95)
+        } else {
+            instrument.pulse_width.clamp(0.05, 0.95)
+        };
+
+        let pitch_env_ratio = if self.pitch_shift > 1e-4 {
             let semitones = self.pitch_shift;
             self.pitch_shift *= self.pitch_decay_coeff;
             2.0f32.powf(semitones / 12.0)
         } else {
             1.0
         };
+        let pitch_ratio = pitch_env_ratio * lfo_pitch_ratio;
 
         let phase_mod = if instrument.fm_index > 0.0 {
             let fm_index = instrument.fm_index.clamp(0.0, 10.0);
@@ -229,7 +321,8 @@ impl Voice {
         };
 
         let unison = instrument.unison.clamp(1, 7) as usize;
-        let mut osc = if unison <= 1 || instrument.detune <= 0.0 {
+        let stereo_unison = unison > 1 && instrument.detune > 0.0 && instrument.unison_spread > 0.0;
+        let (mut osc_l, mut osc_r) = if unison <= 1 || instrument.detune <= 0.0 {
             let inc = if pitch_ratio != 1.0 {
                 (self.phase_incs[0] * pitch_ratio).clamp(0.0, 0.49)
             } else {
@@ -244,8 +337,9 @@ impl Voice {
             } else {
                 self.phases[0]
             };
-            waveform(instrument.waveform, p, rng)
-        } else {
+            let s = waveform(instrument.waveform, p, pw, rng);
+            (s, s)
+        } else if !stereo_unison {
             let mut sum = 0.0f32;
             for i in 0..unison {
                 let inc = if pitch_ratio != 1.0 {
@@ -262,10 +356,57 @@ impl Voice {
                 } else {
                     self.phases[i]
                 };
-                sum += waveform(instrument.waveform, p, rng);
+                sum += waveform(instrument.waveform, p, pw, rng);
             }
-            sum / (unison as f32).sqrt()
+            let s = sum / (unison as f32).sqrt();
+            (s, s)
+        } else {
+            let spread = instrument.unison_spread.clamp(0.0, 1.0);
+            let mut sum_l = 0.0f32;
+            let mut sum_r = 0.0f32;
+            for i in 0..unison {
+                let inc = if pitch_ratio != 1.0 {
+                    (self.phase_incs[i] * pitch_ratio).clamp(0.0, 0.49)
+                } else {
+                    self.phase_incs[i]
+                };
+                self.phases[i] += inc;
+                if self.phases[i] >= 1.0 {
+                    self.phases[i] -= 1.0;
+                }
+                let p = if phase_mod != 0.0 {
+                    (self.phases[i] + phase_mod).rem_euclid(1.0)
+                } else {
+                    self.phases[i]
+                };
+                let s = waveform(instrument.waveform, p, pw, rng);
+                let t = -0.5 + (i as f32) / (unison - 1) as f32;
+                let pan = t * 2.0 * spread;
+                let gain_l = ((1.0 - pan) * 0.5).sqrt() * std::f32::consts::SQRT_2;
+                let gain_r = ((1.0 + pan) * 0.5).sqrt() * std::f32::consts::SQRT_2;
+                sum_l += s * gain_l;
+                sum_r += s * gain_r;
+            }
+            let norm = (unison as f32).sqrt();
+            (sum_l / norm, sum_r / norm)
         };
+
+        if instrument.osc2_level > 0.0 {
+            let osc2_inc = (self.base_inc * self.osc2_ratio * pitch_ratio).clamp(0.0, 0.49);
+            self.osc2_phase += osc2_inc;
+            if self.osc2_phase >= 1.0 {
+                self.osc2_phase -= 1.0;
+            }
+            let p2 = if phase_mod != 0.0 {
+                (self.osc2_phase + phase_mod).rem_euclid(1.0)
+            } else {
+                self.osc2_phase
+            };
+            let osc2 = instrument.osc2_level.clamp(0.0, 1.0)
+                * waveform(instrument.osc2_waveform, p2, pw, rng);
+            osc_l += osc2;
+            osc_r += osc2;
+        }
 
         if instrument.sub > 0.0 {
             let sub_amount = instrument.sub.clamp(0.0, 1.0);
@@ -275,42 +416,92 @@ impl Voice {
             if self.sub_phase >= 1.0 {
                 self.sub_phase -= 1.0;
             }
-            osc += sub_amount * sub_sample;
+            let sub_val = sub_amount * sub_sample;
+            osc_l += sub_val;
+            osc_r += sub_val;
         }
 
-        let filtered = if instrument.cutoff >= 20_000.0 && instrument.filter_env <= 0.0 {
-            osc
+        let bypass_filter = instrument.filter_mode == FilterMode::LowPass
+            && instrument.cutoff >= 20_000.0
+            && instrument.filter_env <= 0.0
+            && lfo_cutoff_oct == 0.0;
+        let (filtered_l, filtered_r) = if bypass_filter {
+            (osc_l, osc_r)
         } else {
             let env_octaves = instrument.filter_env.clamp(0.0, 8.0) * self.env.clamp(0.0, 1.0);
-            let cutoff = (instrument.cutoff.clamp(20.0, 20_000.0) * 2.0f32.powf(env_octaves))
-                .clamp(20.0, sr * 0.49);
+            let cutoff = (instrument.cutoff.clamp(20.0, 20_000.0)
+                * 2.0f32.powf(env_octaves + lfo_cutoff_oct))
+            .clamp(20.0, sr * 0.49);
             let g = (std::f32::consts::PI * cutoff / sr).tan();
             let k = 2.0 * (1.0 - instrument.resonance.clamp(0.0, 1.0) * 0.98);
             let denom = 1.0 + k * g + g * g;
-            let hp = (osc - (k + g) * self.s1 - self.s2) / denom;
-            let bp = g * hp + self.s1;
-            let lp = g * bp + self.s2;
-            self.s1 = 2.0 * bp - self.s1;
-            self.s2 = 2.0 * lp - self.s2;
-            if self.s1.abs() < 1e-15 {
-                self.s1 = 0.0;
-            }
-            if self.s2.abs() < 1e-15 {
-                self.s2 = 0.0;
-            }
-            lp
+            let fl = svf_step(
+                osc_l,
+                g,
+                k,
+                denom,
+                instrument.filter_mode,
+                &mut self.s1,
+                &mut self.s2,
+            );
+            let fr = if stereo_unison {
+                svf_step(
+                    osc_r,
+                    g,
+                    k,
+                    denom,
+                    instrument.filter_mode,
+                    &mut self.s1_r,
+                    &mut self.s2_r,
+                )
+            } else {
+                fl
+            };
+            (fl, fr)
         };
 
-        let sample = filtered * self.env * self.velocity;
+        let amp = self.env * self.velocity;
+        let sample_l = filtered_l * amp;
+        let sample_r = filtered_r * amp;
 
         if self.stage == Stage::Release && self.env <= 0.0 {
             self.env = 0.0;
             self.stage = Stage::Idle;
             self.s1 = 0.0;
             self.s2 = 0.0;
-            return (sample, true);
+            self.s1_r = 0.0;
+            self.s2_r = 0.0;
+            return (sample_l, sample_r, true);
         }
-        (sample, false)
+        (sample_l, sample_r, false)
+    }
+}
+
+#[inline]
+fn svf_step(
+    input: f32,
+    g: f32,
+    k: f32,
+    denom: f32,
+    mode: FilterMode,
+    s1: &mut f32,
+    s2: &mut f32,
+) -> f32 {
+    let hp = (input - (k + g) * *s1 - *s2) / denom;
+    let bp = g * hp + *s1;
+    let lp = g * bp + *s2;
+    *s1 = 2.0 * bp - *s1;
+    *s2 = 2.0 * lp - *s2;
+    if s1.abs() < 1e-15 {
+        *s1 = 0.0;
+    }
+    if s2.abs() < 1e-15 {
+        *s2 = 0.0;
+    }
+    match mode {
+        FilterMode::LowPass => lp,
+        FilterMode::HighPass => hp,
+        FilterMode::BandPass => bp,
     }
 }
 
@@ -564,6 +755,7 @@ struct TrackVoices {
     muted: bool,
     solo: bool,
     enabled_gain: f32,
+    last_pitch: Option<u8>,
 }
 
 impl TrackVoices {
@@ -579,6 +771,7 @@ impl TrackVoices {
             muted: false,
             solo: false,
             enabled_gain: if instrument.enabled { 1.0 } else { 0.0 },
+            last_pitch: None,
         }
     }
 
@@ -601,7 +794,7 @@ fn next_noise(rng: &mut u32) -> f32 {
     (x as f32 / u32::MAX as f32) * 2.0 - 1.0
 }
 
-fn waveform(shape: Waveform, phase: f32, rng: &mut u32) -> f32 {
+fn waveform(shape: Waveform, phase: f32, pulse_width: f32, rng: &mut u32) -> f32 {
     match shape {
         Waveform::Sine => (phase * TWO_PI).sin(),
         Waveform::Square => {
@@ -620,7 +813,7 @@ fn waveform(shape: Waveform, phase: f32, rng: &mut u32) -> f32 {
             }
         }
         Waveform::Pulse => {
-            if phase < 0.25 {
+            if phase < pulse_width {
                 1.0
             } else {
                 -1.0
@@ -1132,7 +1325,9 @@ impl SynthEngine {
             });
 
         let was_idle = t.voices[slot].is_idle();
-        t.voices[slot].start(pitch, velocity, &instrument, sr, gate);
+        let prev_pitch = t.last_pitch;
+        t.voices[slot].start(pitch, velocity, &instrument, sr, gate, prev_pitch);
+        t.last_pitch = Some(pitch);
         if was_idle {
             self.active_voices += 1;
         }
@@ -1299,13 +1494,15 @@ impl SynthEngine {
             let track = &mut tracks[ti];
             let instrument = track.instrument;
             let rates = track.rates;
-            let mut mono = 0.0f32;
+            let mut v_l = 0.0f32;
+            let mut v_r = 0.0f32;
             for voice in &mut track.voices {
-                let (sample, done) = voice.next_sample(&instrument, &rates, *sample_rate, rng);
+                let (sl, sr_out, done) = voice.next_sample(&instrument, &rates, *sample_rate, rng);
                 if done {
                     finished += 1;
                 }
-                mono += sample;
+                v_l += sl;
+                v_r += sr_out;
             }
 
             if track.sample.playing() {
@@ -1335,7 +1532,9 @@ impl SynthEngine {
                             finished += 1;
                         } else {
                             let fade_env = track.sample.fade_envelope();
-                            mono += frame * track.sample.gain * track.sample.level * fade_env;
+                            let s = frame * track.sample.gain * track.sample.level * fade_env;
+                            v_l += s;
+                            v_r += s;
                             track.sample.elapsed_frames += 1.0;
                             track.sample.position += track.sample.step * warp;
                             let end = pool.frames(track.sample.slot).len() as f64;
@@ -1358,14 +1557,15 @@ impl SynthEngine {
             } else if track.enabled_gain > target {
                 track.enabled_gain = (track.enabled_gain - (1.0 / 128.0)).max(target);
             }
-            mono *= track.enabled_gain;
+            v_l *= track.enabled_gain;
+            v_r *= track.enabled_gain;
             if self.scope_track == Some(ti) {
-                self.scope_sample = mono;
+                self.scope_sample = 0.5 * (v_l + v_r);
             }
 
             let (l, r) = track.effects.process_with_sidechain(
-                mono,
-                mono,
+                v_l,
+                v_r,
                 &self.last_frame_outputs,
                 ti,
                 *track_count,
@@ -2261,5 +2461,134 @@ mod tests {
             let (l, r) = e.process_frame(&mut peaks);
             assert_eq!((l, r), (0.0, 0.0));
         }
+    }
+
+    #[test]
+    fn filter_modes_produce_distinct_responses() {
+        let mut peaks = [0.0; MAX_TRACKS];
+        let mut run = |mode: FilterMode| {
+            let mut e = SynthEngine::new(44_100);
+            e.set_track_count(1);
+            let mut inst = Instrument::preset("Lead");
+            inst.waveform = Waveform::Saw;
+            inst.cutoff = 1_000.0;
+            inst.filter_mode = mode;
+            e.configure_track(0, inst, 1.0, 0.0, false, false);
+            e.note_on(0, 48, 127, HELD);
+            let mut energy = 0.0f32;
+            for _ in 0..1_000 {
+                let (l, _) = e.process_frame(&mut peaks);
+                energy += l * l;
+            }
+            energy
+        };
+        let lp = run(FilterMode::LowPass);
+        let hp = run(FilterMode::HighPass);
+        let bp = run(FilterMode::BandPass);
+        assert!(lp > 0.0 && hp > 0.0 && bp > 0.0);
+        assert!((lp - hp).abs() > 0.1);
+        assert!((lp - bp).abs() > 0.1);
+    }
+
+    #[test]
+    fn unison_spread_pans_across_stereo() {
+        let mut peaks = [0.0; MAX_TRACKS];
+        let mut e = SynthEngine::new(44_100);
+        e.set_track_count(1);
+        let mut inst = Instrument::preset("Supersaw");
+        inst.unison_spread = 1.0;
+        e.configure_track(0, inst, 1.0, 0.0, false, false);
+        e.note_on(0, 60, 127, HELD);
+
+        let mut stereo_diff = 0.0f32;
+        for _ in 0..1_000 {
+            let (l, r) = e.process_frame(&mut peaks);
+            stereo_diff = stereo_diff.max((l - r).abs());
+        }
+        assert!(stereo_diff > 1e-3);
+    }
+
+    #[test]
+    fn osc2_adds_second_oscillator() {
+        let mut peaks = [0.0; MAX_TRACKS];
+        let mut run = |osc2_level: f32| {
+            let mut e = SynthEngine::new(44_100);
+            e.set_track_count(1);
+            let mut inst = Instrument::preset("Lead");
+            inst.waveform = Waveform::Sine;
+            inst.osc2_waveform = Waveform::Saw;
+            inst.osc2_octave = 1;
+            inst.osc2_level = osc2_level;
+            e.configure_track(0, inst, 1.0, 0.0, false, false);
+            e.note_on(0, 60, 127, HELD);
+            (0..200)
+                .map(|_| e.process_frame(&mut peaks).0)
+                .collect::<Vec<_>>()
+        };
+        let a = run(0.0);
+        let b = run(0.8);
+        let diff: f32 = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).sum();
+        assert!(diff > 1.0);
+    }
+
+    #[test]
+    fn glide_smooths_pitch_between_notes() {
+        let mut peaks = [0.0; MAX_TRACKS];
+        let mut e = SynthEngine::new(44_100);
+        e.set_track_count(1);
+        let mut inst = Instrument::preset("Lead");
+        inst.waveform = Waveform::Sine;
+        inst.attack = 0.0;
+        inst.glide = 0.2;
+        e.configure_track(0, inst, 1.0, 0.0, false, false);
+        e.note_on(0, 48, 127, 500);
+        for _ in 0..600 {
+            e.process_frame(&mut peaks);
+        }
+        e.note_on(0, 72, 127, 4_000);
+        let mut zc_early = 0usize;
+        let mut prev = 0.0f32;
+        for _ in 0..400 {
+            let (l, _) = e.process_frame(&mut peaks);
+            if (prev <= 0.0 && l > 0.0) || (prev >= 0.0 && l < 0.0) {
+                zc_early += 1;
+            }
+            prev = l;
+        }
+        for _ in 0..8_000 {
+            e.process_frame(&mut peaks);
+        }
+        let mut zc_late = 0usize;
+        for _ in 0..400 {
+            let (l, _) = e.process_frame(&mut peaks);
+            if (prev <= 0.0 && l > 0.0) || (prev >= 0.0 && l < 0.0) {
+                zc_late += 1;
+            }
+            prev = l;
+        }
+        assert!(zc_late > zc_early);
+    }
+
+    #[test]
+    fn lfo_pitch_modulates_oscillator() {
+        let mut peaks = [0.0; MAX_TRACKS];
+        let mut run = |depth: f32| {
+            let mut e = SynthEngine::new(44_100);
+            e.set_track_count(1);
+            let mut inst = Instrument::preset("Lead");
+            inst.waveform = Waveform::Sine;
+            inst.lfo_rate = 8.0;
+            inst.lfo_depth = depth;
+            inst.lfo_target = LfoTarget::Pitch;
+            e.configure_track(0, inst, 1.0, 0.0, false, false);
+            e.note_on(0, 60, 127, HELD);
+            (0..2_000)
+                .map(|_| e.process_frame(&mut peaks).0)
+                .collect::<Vec<_>>()
+        };
+        let dry = run(0.0);
+        let wet = run(1.0);
+        let diff: f32 = dry.iter().zip(&wet).map(|(x, y)| (x - y).abs()).sum();
+        assert!(diff > 5.0);
     }
 }

@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::models::instrument::{FilterMode, LfoTarget};
 use crate::models::{Arp, EffectKind, Note, TrackKind, Waveform};
 
 /// A rectangle of the arrangement: a run of tracks and a span of beats.
@@ -385,6 +386,25 @@ pub enum Event {
     SetInstrumentWaveform {
         track: usize,
         waveform: Waveform,
+    },
+    /// Set the extended synthesis controls of a track's instrument.
+    SetInstrumentSynth {
+        track: usize,
+        unison: u8,
+        unison_spread: f32,
+        filter_mode: FilterMode,
+        filter_env: f32,
+        fm_ratio: f32,
+        fm_index: f32,
+        pulse_width: f32,
+        glide: f32,
+        osc2_waveform: Waveform,
+        osc2_octave: i32,
+        osc2_detune: f32,
+        osc2_level: f32,
+        lfo_rate: f32,
+        lfo_depth: f32,
+        lfo_target: LfoTarget,
     },
     /// Set a MIDI track's arpeggiator. A dial drag sends a stream of these.
     SetTrackArp {

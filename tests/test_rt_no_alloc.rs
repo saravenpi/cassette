@@ -53,9 +53,10 @@ mod red_zone {
         let song = Song::new();
         let mut core = RenderCore::new(&song, DEFAULT_SAMPLE_RATE);
         core.apply(RtCommand::Play);
+        let initial = lane();
         core.apply(RtCommand::SetBlocks {
             track: 0,
-            blocks: lane(),
+            blocks: initial.clone(),
         });
         core.apply(RtCommand::NoteOn {
             track: 0,
@@ -115,9 +116,10 @@ mod red_zone {
     fn replacing_a_non_empty_mirror_allocates_and_frees_nothing() {
         let song = Song::new();
         let mut core = RenderCore::new(&song, DEFAULT_SAMPLE_RATE);
+        let initial = lane();
         core.apply(RtCommand::SetBlocks {
             track: 0,
-            blocks: lane(),
+            blocks: initial.clone(),
         });
         let keep = lane();
         let replacement: Arc<[MirroredBlock]> = Arc::from(vec![MirroredBlock {
@@ -153,9 +155,10 @@ mod red_zone {
     fn mirroring_and_playing_notes_allocates_nothing() {
         let song = Song::new();
         let mut core = RenderCore::new(&song, DEFAULT_SAMPLE_RATE);
+        let initial = lane();
         core.apply(RtCommand::SetBlocks {
             track: 0,
-            blocks: lane(),
+            blocks: initial.clone(),
         });
         let notes: Arc<[MirroredNote]> = (0..32)
             .map(|i| MirroredNote {
@@ -186,9 +189,10 @@ mod red_zone {
     fn reordering_a_track_allocates_nothing() {
         let song = Song::new();
         let mut core = RenderCore::new(&song, DEFAULT_SAMPLE_RATE);
+        let initial = lane();
         core.apply(RtCommand::SetBlocks {
             track: 0,
-            blocks: lane(),
+            blocks: initial.clone(),
         });
 
         assert_no_alloc::assert_no_alloc(|| {
@@ -308,9 +312,10 @@ mod red_zone {
         let (return_prod, mut _return_cons) =
             rtrb::RingBuffer::<Box<cassette::core::effects::EffectInstance>>::new(256);
         core.set_effect_rings(handoff_cons, return_prod);
+        let initial = lane();
         core.apply(RtCommand::SetBlocks {
             track: 0,
-            blocks: lane(),
+            blocks: initial.clone(),
         });
         let chain = eight_effects();
         for effect in chain.effects() {
@@ -387,9 +392,10 @@ mod red_zone {
         let (return_prod, mut _return_cons) =
             rtrb::RingBuffer::<Box<cassette::core::effects::EffectInstance>>::new(256);
         core.set_effect_rings(handoff_cons, return_prod);
+        let initial = lane();
         core.apply(RtCommand::SetBlocks {
             track: 0,
-            blocks: lane(),
+            blocks: initial.clone(),
         });
         let chain = eight_effects();
         for effect in chain.effects() {
@@ -449,13 +455,15 @@ mod red_zone {
     fn deleting_a_track_allocates_nothing() {
         let song = Song::new();
         let mut core = RenderCore::new(&song, DEFAULT_SAMPLE_RATE);
+        let keep0 = lane();
+        let keep1 = lane();
         core.apply(RtCommand::SetBlocks {
             track: 0,
-            blocks: lane(),
+            blocks: keep0.clone(),
         });
         core.apply(RtCommand::SetBlocks {
             track: 1,
-            blocks: lane(),
+            blocks: keep1.clone(),
         });
 
         assert_no_alloc::assert_no_alloc(|| {

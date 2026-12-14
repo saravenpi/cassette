@@ -213,3 +213,51 @@ export function isBandActive(band: EqBand): boolean {
 export function formatFreq(f: number): string {
 	return f >= 1000 ? `${(f / 1000).toFixed(f % 1000 === 0 ? 0 : 1)}k` : `${Math.round(f)}`;
 }
+
+export function clampBandQ(q: number): number {
+	if (!Number.isFinite(q)) return 1.0;
+	return Math.max(0.1, Math.min(10.0, +q.toFixed(2)));
+}
+
+export function fineDragScale(shiftKey: boolean): number {
+	return shiftKey ? 0.15 : 1;
+}
+
+export function computeScopeSpectrum(
+	frames: readonly number[],
+	sampleRate: number,
+	bins = 36
+): number[] {
+	const count = Math.max(0, Math.floor(bins));
+	if (count === 0) return [];
+	if (frames.length < 2) return new Array(count).fill(0);
+
+	const sr = Math.max(1, sampleRate);
+	const winLen = Math.min(512, frames.length);
+	const start = frames.length - winLen;
+	const out = new Array<number>(count);
+	const denom = Math.max(1, count - 1);
+
+	for (let i = 0; i < count; i++) {
+		const frac = count > 1 ? i / denom : 0;
+		const freq = Math.min(sr * 0.48, 30 * Math.pow(18000 / 30, frac));
+		const omega = (2 * Math.PI * freq) / sr;
+		const coeff = 2 * Math.cos(omega);
+
+		let s1 = 0;
+		let s2 = 0;
+		for (let k = 0; k < winLen; k++) {
+			const hann = 0.5 - 0.5 * Math.cos((2 * Math.PI * k) / winLen);
+			const s0 = frames[start + k] * hann + coeff * s1 - s2;
+			s2 = s1;
+			s1 = s0;
+		}
+
+		const power = Math.max(0, s1 * s1 + s2 * s2 - coeff * s1 * s2);
+		const mag = Math.max(1e-5, Math.sqrt(power) / (winLen * 0.25));
+		const dbNorm = (20 * Math.log10(mag) + 54) / 54;
+		out[i] = Math.max(0, Math.min(1, dbNorm));
+	}
+
+	return out;
+}

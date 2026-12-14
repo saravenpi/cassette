@@ -1,8 +1,12 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
+	import { scope } from '$lib/api';
 	import {
+		clampBandQ,
 		computeCompositeCurve,
+		computeScopeSpectrum,
 		EQ_FILTER_TYPES,
+		fineDragScale,
 		formatFreq,
 		FREQ_GRID,
 		freqToX,
@@ -35,7 +39,15 @@
 	const HEIGHT = $derived(Math.max(80, displayHeight));
 
 	let selectedBand = $state(2);
-	let dragging = $state<{ band: number; startX: number; startY: number; startQ: number } | null>(null);
+	let dragging = $state<{
+		band: number;
+		startX: number;
+		startY: number;
+		startFreq: number;
+		startGain: number;
+		startQ: number;
+		startFine: boolean;
+	} | null>(null);
 	let svgElem = $state<SVGSVGElement | null>(null);
 	let lastWheelAt = 0;
 
@@ -51,6 +63,9 @@
 
 	let spectrum = $state<number[]>(new Array(SPECTRUM_BINS).fill(0));
 	let animId: number | null = null;
+	let latestSpectrum: number[] | null = null;
+	let waitingScope = false;
+	let destroyed = false;
 
 	const currentLevel = $derived.by(() => {
 		if (index === MASTER_TRACK) {
@@ -60,34 +75,41 @@
 	});
 
 	const isPlaying = $derived(session.snapshot?.playing ?? false);
+	const activeScope = $derived(
+		isPlaying && (index === session.snapshot?.cursor.track || currentLevel > 0.002)
+	);
 
 	function animateSpectrum(): void {
-		const level = currentLevel;
-		const playing = isPlaying && level > 0.002;
-		const now = performance.now() * 0.003;
+		if (destroyed) return;
+		const active = activeScope;
+		if (active && !waitingScope) {
+			waitingScope = true;
+			scope()
+				.then((frames) => {
+					if (!destroyed) {
+						latestSpectrum = computeScopeSpectrum(
+							frames,
+							session.snapshot?.sampleRate ?? 44100,
+							SPECTRUM_BINS
+						);
+					}
+				})
+				.catch(() => {})
+				.finally(() => {
+					waitingScope = false;
+				});
+		} else if (!active) {
+			latestSpectrum = null;
+		}
 
 		const next = spectrum.slice();
 		for (let i = 0; i < SPECTRUM_BINS; i++) {
-			if (playing) {
-				const frac = i / (SPECTRUM_BINS - 1);
-				const f = 30 * Math.pow(18000 / 30, frac);
-				const sub = Math.exp(-Math.pow((Math.log(f) - Math.log(80)) / 1.0, 2));
-				const lowmid = 0.8 * Math.exp(-Math.pow((Math.log(f) - Math.log(300)) / 1.2, 2));
-				const mid = 0.6 * Math.exp(-Math.pow((Math.log(f) - Math.log(1500)) / 1.5, 2));
-				const air = 0.4 * Math.exp(-Math.pow((Math.log(f) - Math.log(8000)) / 1.8, 2));
-				const waves =
-					Math.sin(now * 2.1 + i * 0.4) * 0.2 +
-					Math.sin(now * 4.7 + i * 0.8) * 0.15 +
-					Math.sin(now * 1.3 - i * 0.3) * 0.25;
-				let target = level * (sub + lowmid + mid + air + waves) * 1.4;
-				let eqOffsetDb = 0;
-				for (const b of bands) {
-					eqOffsetDb += (b.gain * Math.exp(-Math.pow(Math.log(f / b.freq) / (1.0 / b.q), 2))) * 0.05;
-				}
-				target = Math.max(0, target * Math.pow(10, eqOffsetDb / 20));
-				next[i] += (target - next[i]) * 0.25;
+			if (active && latestSpectrum !== null) {
+				const target = latestSpectrum[i] ?? 0;
+				next[i] += (target - next[i]) * 0.3;
 			} else {
 				next[i] *= 0.84;
+				if (next[i] < 0.0005) next[i] = 0;
 			}
 		}
 		spectrum = next;
@@ -99,6 +121,7 @@
 	});
 
 	onDestroy(() => {
+		destroyed = true;
 		if (animId !== null) cancelAnimationFrame(animId);
 		stopDrag();
 	});
@@ -130,12 +153,22 @@
 	}
 
 	function onNodePointerDown(event: PointerEvent, b: number): void {
+		if (event.button !== 0) return;
 		selectedBand = b;
+		if (event.detail === 2) return;
 		session.dispatch('checkpoint');
 		event.preventDefault();
 		event.stopPropagation();
-		const startQ = bands[b]?.q ?? 1.0;
-		dragging = { band: b, startX: event.clientX, startY: event.clientY, startQ };
+		const band = bands[b];
+		dragging = {
+			band: b,
+			startX: event.clientX,
+			startY: event.clientY,
+			startFreq: band?.freq ?? 1000,
+			startGain: band?.gain ?? 0,
+			startQ: band?.q ?? 1.0,
+			startFine: event.shiftKey
+		};
 		window.addEventListener('pointermove', onPointerMove);
 		window.addEventListener('pointerup', onPointerUp);
 		window.addEventListener('pointercancel', onPointerUp);
@@ -144,21 +177,37 @@
 	function onPointerMove(event: PointerEvent): void {
 		if (dragging === null || svgElem === null) return;
 		const rect = svgElem.getBoundingClientRect();
-		const mouseX = Math.max(0, Math.min(WIDTH, ((event.clientX - rect.left) / rect.width) * WIDTH));
-		const mouseY = Math.max(0, Math.min(HEIGHT, ((event.clientY - rect.top) / rect.height) * HEIGHT));
+		if (rect.width <= 0 || rect.height <= 0) return;
 		const b = dragging.band;
 		const band = bands[b];
 		if (!band) return;
 
-		const newFreq = Math.round(xToFreq(mouseX, WIDTH));
+		if (event.shiftKey !== dragging.startFine) {
+			dragging = {
+				band: b,
+				startX: event.clientX,
+				startY: event.clientY,
+				startFreq: band.freq,
+				startGain: band.gain,
+				startQ: band.q,
+				startFine: event.shiftKey
+			};
+		}
+
+		const scale = fineDragScale(event.shiftKey);
+		const dxSvg = ((event.clientX - dragging.startX) / rect.width) * WIDTH * scale;
+		const dySvg = ((event.clientY - dragging.startY) / rect.height) * HEIGHT * scale;
+		const anchorX = freqToX(dragging.startFreq, WIDTH);
+		const newFreq = Math.round(xToFreq(Math.max(0, Math.min(WIDTH, anchorX + dxSvg)), WIDTH));
 		session.queueEffectParam(index, at, b * 4, newFreq);
 
 		if (band.type === 0 || band.type === 4) {
-			const dy = dragging.startY - event.clientY;
-			const newQ = Math.max(0.1, Math.min(10.0, +(dragging.startQ * (1 + dy * 0.01)).toFixed(2)));
+			const dy = (dragging.startY - event.clientY) * scale;
+			const newQ = clampBandQ(dragging.startQ * (1 + dy * 0.01));
 			session.queueEffectParam(index, at, b * 4 + 2, newQ);
 		} else if (band.type !== 5) {
-			const newGain = +yToGain(mouseY, HEIGHT).toFixed(1);
+			const anchorY = gainToY(dragging.startGain, HEIGHT);
+			const newGain = +yToGain(Math.max(0, Math.min(HEIGHT, anchorY + dySvg)), HEIGHT).toFixed(1);
 			session.queueEffectParam(index, at, b * 4 + 1, newGain);
 		}
 	}
@@ -174,7 +223,22 @@
 		window.removeEventListener('pointercancel', onPointerUp);
 	}
 
-	function onNodeWheel(event: WheelEvent, b: number): void {
+	function onNodeDoubleClick(event: MouseEvent, b: number): void {
+		event.preventDefault();
+		event.stopPropagation();
+		const band = bands[b];
+		if (!band) return;
+		selectedBand = b;
+		session.dispatch('checkpoint');
+		if (band.type === 0 || band.type === 4 || band.type === 5) {
+			session.queueEffectParam(index, at, b * 4 + 2, 1.0);
+		} else {
+			session.queueEffectParam(index, at, b * 4 + 1, 0);
+		}
+	}
+
+	function onBandWheel(event: WheelEvent, b: number): void {
+		if (event.deltaY === 0) return;
 		event.preventDefault();
 		event.stopPropagation();
 		const band = bands[b];
@@ -184,9 +248,41 @@
 			session.dispatch('checkpoint');
 		}
 		lastWheelAt = now;
-		const factor = event.deltaY > 0 ? 0.9 : 1.1;
-		const nextQ = Math.max(0.1, Math.min(10.0, +(band.q * factor).toFixed(2)));
+		const factor = event.deltaY > 0 ? 0.92 : 1.08;
+		const nextQ = clampBandQ(band.q * factor);
 		session.queueEffectParam(index, at, b * 4 + 2, nextQ);
+	}
+
+	function commitParamInput(
+		input: HTMLInputElement,
+		offset: number,
+		fallback: number,
+		min: number,
+		max: number,
+		decimals: number
+	): void {
+		const raw = input.value.trim();
+		const parsed = raw === '' ? Number.NaN : Number(raw);
+		if (!Number.isFinite(parsed)) {
+			input.value = String(fallback);
+			return;
+		}
+		const clamped = Math.max(min, Math.min(max, Number(parsed.toFixed(decimals))));
+		input.value = String(clamped);
+		session.dispatch('checkpoint');
+		session.queueEffectParam(index, at, selectedBand * 4 + offset, clamped);
+	}
+
+	function onParamKeyDown(event: KeyboardEvent, currentValue: number): void {
+		event.stopPropagation();
+		const target = event.currentTarget;
+		if (!(target instanceof HTMLInputElement)) return;
+		if (event.key === 'Enter') {
+			target.blur();
+		} else if (event.key === 'Escape') {
+			target.value = String(currentValue);
+			target.blur();
+		}
 	}
 
 	function setBandType(t: number): void {
@@ -201,6 +297,7 @@
 			bind:this={svgElem}
 			viewBox="0 0 {WIDTH} {HEIGHT}"
 			class="display-svg"
+			onwheel={(e) => onBandWheel(e, selectedBand)}
 		>
 			<defs>
 				<linearGradient id="curveGradient" x1="0" y1="0" x2="0" y2="1">
@@ -261,7 +358,8 @@
 						class:active={isBandActive(band)}
 						transform="translate({pos.x.toFixed(1)}, {pos.y.toFixed(1)})"
 						onpointerdown={(e) => onNodePointerDown(e, b)}
-						onwheel={(e) => onNodeWheel(e, b)}
+						ondblclick={(e) => onNodeDoubleClick(e, b)}
+						onwheel={(e) => onBandWheel(e, b)}
 						role="button"
 						tabindex="0"
 						aria-label="Band {b + 1}"
@@ -309,34 +407,98 @@
 
 			<div class="dials-row">
 				{#if freqSpec}
-					<Knob
-						spec={freqSpec}
-						value={currentBand.freq}
-						label="Band {selectedBand + 1} Freq"
-						onbegin={() => session.dispatch('checkpoint')}
-						oninput={(val) => session.queueEffectParam(index, at, selectedBand * 4, val)}
-					/>
+					<div class="dial-cell">
+						<Knob
+							spec={freqSpec}
+							value={currentBand.freq}
+							label="Band {selectedBand + 1} Freq"
+							onbegin={() => session.dispatch('checkpoint')}
+							oninput={(val) => session.queueEffectParam(index, at, selectedBand * 4, val)}
+						/>
+						<input
+							type="number"
+							class="param-input"
+							aria-label="Band {selectedBand + 1} Freq value"
+							min={freqSpec.min}
+							max={freqSpec.max}
+							step="1"
+							value={Math.round(currentBand.freq)}
+							onchange={(e) =>
+								commitParamInput(
+									e.currentTarget,
+									0,
+									Math.round(currentBand.freq),
+									freqSpec.min,
+									freqSpec.max,
+									0
+								)}
+							onkeydown={(e) => onParamKeyDown(e, Math.round(currentBand.freq))}
+						/>
+					</div>
 				{/if}
 
 				{#if gainSpec}
-					<Knob
-						spec={gainSpec}
-						value={currentBand.gain}
-						disabled={currentBand.type === 0 || currentBand.type === 4 || currentBand.type === 5}
-						label="Band {selectedBand + 1} Gain"
-						onbegin={() => session.dispatch('checkpoint')}
-						oninput={(val) => session.queueEffectParam(index, at, selectedBand * 4 + 1, val)}
-					/>
+					<div class="dial-cell">
+						<Knob
+							spec={gainSpec}
+							value={currentBand.gain}
+							disabled={currentBand.type === 0 || currentBand.type === 4 || currentBand.type === 5}
+							label="Band {selectedBand + 1} Gain"
+							onbegin={() => session.dispatch('checkpoint')}
+							oninput={(val) => session.queueEffectParam(index, at, selectedBand * 4 + 1, val)}
+						/>
+						<input
+							type="number"
+							class="param-input"
+							aria-label="Band {selectedBand + 1} Gain value"
+							min={gainSpec.min}
+							max={gainSpec.max}
+							step="0.1"
+							disabled={currentBand.type === 0 || currentBand.type === 4 || currentBand.type === 5}
+							value={Number(currentBand.gain.toFixed(1))}
+							onchange={(e) =>
+								commitParamInput(
+									e.currentTarget,
+									1,
+									Number(currentBand.gain.toFixed(1)),
+									gainSpec.min,
+									gainSpec.max,
+									1
+								)}
+							onkeydown={(e) => onParamKeyDown(e, Number(currentBand.gain.toFixed(1)))}
+						/>
+					</div>
 				{/if}
 
 				{#if qSpec}
-					<Knob
-						spec={qSpec}
-						value={currentBand.q}
-						label="Band {selectedBand + 1} Q"
-						onbegin={() => session.dispatch('checkpoint')}
-						oninput={(val) => session.queueEffectParam(index, at, selectedBand * 4 + 2, val)}
-					/>
+					<div class="dial-cell">
+						<Knob
+							spec={qSpec}
+							value={currentBand.q}
+							label="Band {selectedBand + 1} Q"
+							onbegin={() => session.dispatch('checkpoint')}
+							oninput={(val) => session.queueEffectParam(index, at, selectedBand * 4 + 2, val)}
+						/>
+						<input
+							type="number"
+							class="param-input"
+							aria-label="Band {selectedBand + 1} Q value"
+							min={qSpec.min}
+							max={qSpec.max}
+							step="0.01"
+							value={Number(currentBand.q.toFixed(2))}
+							onchange={(e) =>
+								commitParamInput(
+									e.currentTarget,
+									2,
+									Number(currentBand.q.toFixed(2)),
+									qSpec.min,
+									qSpec.max,
+									2
+								)}
+							onkeydown={(e) => onParamKeyDown(e, Number(currentBand.q.toFixed(2)))}
+						/>
+					</div>
 				{/if}
 			</div>
 		</div>
@@ -545,5 +707,43 @@
 		align-items: center;
 		justify-content: space-between;
 		gap: 4px;
+	}
+
+	.dial-cell {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 2px;
+	}
+
+	.param-input {
+		width: 58px;
+		height: 18px;
+		padding: 0 3px;
+		background: var(--bg);
+		border: 1px solid var(--border-subtle);
+		color: var(--text);
+		font-size: 10px;
+		font-variant-numeric: tabular-nums;
+		text-align: center;
+		appearance: textfield;
+		-moz-appearance: textfield;
+	}
+
+	.param-input::-webkit-outer-spin-button,
+	.param-input::-webkit-inner-spin-button {
+		-webkit-appearance: none;
+		margin: 0;
+	}
+
+	.param-input:focus {
+		outline: none;
+		border-color: var(--green);
+	}
+
+	.param-input:disabled {
+		color: var(--dim);
+		opacity: 0.5;
+		cursor: default;
 	}
 </style>

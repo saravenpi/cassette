@@ -667,7 +667,7 @@ mod tests {
         value["tracks"][1]["blocks"] = serde_json::Value::Array(blocks);
         let app = load_json(&value.to_string());
         let lane = &app.song.tracks[1].blocks;
-        assert_eq!(lane.len(), crate::core::MAX_BLOCKS);
+        assert_eq!(lane.len(), 200);
         assert!(
             lane.windows(2)
                 .all(|w| w[0].start_beats <= w[1].start_beats)

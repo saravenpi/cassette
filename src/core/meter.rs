@@ -23,7 +23,11 @@ impl LevelMeter {
 
     /// Feed one peak measurement.
     pub fn update(&mut self, input: f32) {
-        let input = input.clamp(0.0, 1.0);
+        let input = if input.is_finite() {
+            input.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
         if input > self.level {
             self.level += (input - self.level) * Self::ATTACK;
         } else {
@@ -118,5 +122,13 @@ mod tests {
         bank.update(&peaks);
         assert!(bank.level(1) > 0.0);
         assert_eq!(bank.level(4), 0.0);
+    }
+
+    #[test]
+    fn meter_preserves_overs_above_unity() {
+        let mut meter = LevelMeter::default();
+        meter.update(1.05);
+        assert!((meter.peak() - 1.05).abs() < 1e-6);
+        assert!(meter.level() > 0.45);
     }
 }

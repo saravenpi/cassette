@@ -5,11 +5,11 @@
 //! a fixed array filled by copying from a slice the control thread sends; the
 //! render path never allocates or frees it. The note mirror works the same way.
 
+use crate::core::MAX_TRACKS;
 use crate::core::audio::SharedState;
 use crate::core::effects::{EffectHandoff, EffectInstance};
 use crate::core::sample::{NO_SLOT, SampleMsg, SampleTable, Slot};
 use crate::core::synth::{SampleCue, SynthEngine};
-use crate::core::{MAX_BLOCKS, MAX_NOTES, MAX_TRACKS};
 use crate::models::{EffectChain, LoopRegion, Song};
 use crate::utils::time::Tempo;
 use std::sync::Arc;
@@ -140,18 +140,6 @@ impl MirroredBlock {
     }
 }
 
-const EMPTY_BLOCK: MirroredBlock = MirroredBlock {
-    start_beats: 0.0,
-    end_beats: 0.0,
-    slot: NO_SLOT,
-    gain: 0.0,
-    offset_seconds: 0.0,
-    rate: 1.0,
-    source_bpm: 0.0,
-    fade_in_beats: 0.0,
-    fade_out_beats: 0.0,
-};
-
 /// One note, flattened for the audio thread: absolute beats on the timeline,
 /// already clipped to its block's end.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -179,13 +167,6 @@ impl MirroredNote {
         length.round().clamp(1.0, f64::from(u32::MAX - 1)) as u32
     }
 }
-
-const EMPTY_NOTE: MirroredNote = MirroredNote {
-    start_beats: 0.0,
-    end_beats: 0.0,
-    pitch: 0,
-    velocity: 0,
-};
 
 /// Every message the control side can send into the audio thread.
 ///
@@ -402,12 +383,10 @@ impl Transport {
 pub struct RenderCore {
     synth: SynthEngine,
     transport: Transport,
-    /// One block mirror per track, boxed because it is too large for a stack.
-    blocks: Box<[[MirroredBlock; MAX_BLOCKS]]>,
-    block_lens: [usize; MAX_TRACKS],
-    /// One note mirror per track, boxed because it is too large for a stack.
-    notes: Box<[[MirroredNote; MAX_NOTES]]>,
-    note_lens: [usize; MAX_TRACKS],
+    /// One block mirror per track, swapped lock-free via `Arc`.
+    blocks: [Option<Arc<[MirroredBlock]>>; MAX_TRACKS],
+    /// One note mirror per track, swapped lock-free via `Arc`.
+    notes: [Option<Arc<[MirroredNote]>>; MAX_TRACKS],
     /// End of the last mirrored block, in beats; the loop wraps here.
     song_end_beats: f32,
     /// Loop region in beats; the whole song while the end is not past the start.
@@ -447,10 +426,8 @@ impl RenderCore {
         let mut core = Self {
             synth,
             transport: Transport::new(song.bpm(), sample_rate),
-            blocks: vec![[EMPTY_BLOCK; MAX_BLOCKS]; MAX_TRACKS].into_boxed_slice(),
-            block_lens: [0; MAX_TRACKS],
-            notes: vec![[EMPTY_NOTE; MAX_NOTES]; MAX_TRACKS].into_boxed_slice(),
-            note_lens: [0; MAX_TRACKS],
+            blocks: [const { None }; MAX_TRACKS],
+            notes: [const { None }; MAX_TRACKS],
             song_end_beats: 0.0,
             loop_start_beats: song.loop_region().map_or(0.0, |r| r.start_beats),
             loop_end_beats: song.loop_region().map_or(0.0, |r| r.end_beats),
@@ -475,20 +452,33 @@ impl RenderCore {
         self.synth.sample_rate()
     }
 
-    /// Replace one track's block mirror, keeping at most [`MAX_BLOCKS`] blocks.
-    /// Copies into fixed storage, so it neither allocates nor frees.
+    /// Replace one track's block mirror.
     pub fn set_blocks(&mut self, track: usize, blocks: impl AsRef<[MirroredBlock]>) {
-        let blocks = blocks.as_ref();
-        let (Some(slot), Some(len)) = (self.blocks.get_mut(track), self.block_lens.get_mut(track))
-        else {
+        self.set_blocks_arc(track, Arc::from(blocks.as_ref()));
+    }
+
+    fn set_blocks_arc(&mut self, track: usize, blocks: Arc<[MirroredBlock]>) {
+        let Some(slot) = self.blocks.get_mut(track) else {
             return;
         };
-        let kept = blocks.len().min(MAX_BLOCKS);
-        slot[..kept].copy_from_slice(&blocks[..kept]);
-        *len = kept;
+        *slot = Some(blocks);
         self.refresh_song_end();
         self.follow_sample(track);
         self.follow_notes(track);
+    }
+
+    fn track_blocks(&self, track: usize) -> &[MirroredBlock] {
+        self.blocks
+            .get(track)
+            .and_then(|b| b.as_deref())
+            .unwrap_or(&[])
+    }
+
+    fn track_notes(&self, track: usize) -> &[MirroredNote] {
+        self.notes
+            .get(track)
+            .and_then(|n| n.as_deref())
+            .unwrap_or(&[])
     }
 
     /// Point a playing sample voice at the block that now covers the playhead.
@@ -503,12 +493,13 @@ impl RenderCore {
         }
         let beats = self.transport.position_beats_exact();
         let frames_per_beat = self.transport.frames_per_beat();
-        let covering = self.blocks[track][..self.block_lens[track]]
+        let covering = self
+            .track_blocks(track)
             .iter()
             .position(|block| block.slot != NO_SLOT && block.covers(beats));
         match covering {
             Some(index) => {
-                let block = &self.blocks[track][index];
+                let block = self.track_blocks(track)[index];
                 self.synth.retag_sample(track, index as u8);
                 self.synth.set_sample_fades(
                     track,
@@ -527,37 +518,40 @@ impl RenderCore {
         }
         let beats = self.transport.position_beats_exact();
         let frames_per_beat = self.transport.frames_per_beat();
-        let notes = &self.notes[track][..self.note_lens[track]];
+        let notes = self
+            .notes
+            .get(track)
+            .and_then(|n| n.as_deref())
+            .unwrap_or(&[]);
         self.synth
             .follow_notes(track, beats, frames_per_beat, notes);
     }
 
-    /// Replace one track's note mirror, keeping at most [`MAX_NOTES`] notes.
-    /// Copies into fixed storage, so it neither allocates nor frees.
+    /// Replace one track's note mirror.
     pub fn set_notes(&mut self, track: usize, notes: impl AsRef<[MirroredNote]>) {
-        let notes = notes.as_ref();
-        let (Some(slot), Some(len)) = (self.notes.get_mut(track), self.note_lens.get_mut(track))
-        else {
+        self.set_notes_arc(track, Arc::from(notes.as_ref()));
+    }
+
+    fn set_notes_arc(&mut self, track: usize, notes: Arc<[MirroredNote]>) {
+        let Some(slot) = self.notes.get_mut(track) else {
             return;
         };
-        let kept = notes.len().min(MAX_NOTES);
-        slot[..kept].copy_from_slice(&notes[..kept]);
-        *len = kept;
+        *slot = Some(notes);
         self.follow_notes(track);
     }
 
     fn refresh_song_end(&mut self) {
         let mut end = 0.0f32;
         for track in 0..self.synth.track_count() {
-            for block in &self.blocks[track][..self.block_lens[track]] {
+            for block in self.track_blocks(track) {
                 end = end.max(block.end_beats);
             }
         }
         self.song_end_beats = end;
     }
 
-    /// Apply a command. Allocation-free: a `SetBlocks` or `SetNotes` payload is
-    /// copied, not kept.
+    /// Apply a command. Allocation-free: `SetBlocks` and `SetNotes` swap `Arc`
+    /// handles held alive by the control thread's retired list.
     pub fn apply(&mut self, command: RtCommand) {
         match command {
             RtCommand::NoteOn {
@@ -569,27 +563,23 @@ impl RenderCore {
                 .note_on(track as usize, pitch, velocity, u32::MAX),
             RtCommand::NoteOff { track, pitch } => self.synth.note_off(track as usize, pitch),
             RtCommand::AllNotesOff => self.synth.all_notes_off(),
-            RtCommand::SetBlocks { track, blocks } => self.set_blocks(track as usize, &blocks),
-            RtCommand::SetNotes { track, notes } => self.set_notes(track as usize, &notes),
+            RtCommand::SetBlocks { track, blocks } => self.set_blocks_arc(track as usize, blocks),
+            RtCommand::SetNotes { track, notes } => self.set_notes_arc(track as usize, notes),
             RtCommand::SetTrackCount { count } => {
                 self.synth.set_track_count(count as usize);
-                self.block_lens = [0; MAX_TRACKS];
-                self.note_lens = [0; MAX_TRACKS];
+                self.blocks.fill(None);
+                self.notes.fill(None);
                 self.song_end_beats = 0.0;
             }
             RtCommand::DeleteTrack { track } => {
                 let track = track as usize;
                 let count = self.synth.track_count();
                 if track < count && count > 1 {
-                    for i in track..(count - 1) {
-                        self.blocks[i] = self.blocks[i + 1];
-                        self.block_lens[i] = self.block_lens[i + 1];
-                        self.notes[i] = self.notes[i + 1];
-                        self.note_lens[i] = self.note_lens[i + 1];
-                    }
+                    self.blocks[track..count].rotate_left(1);
+                    self.notes[track..count].rotate_left(1);
                     let last = count - 1;
-                    self.block_lens[last] = 0;
-                    self.note_lens[last] = 0;
+                    self.blocks[last] = None;
+                    self.notes[last] = None;
                     self.refresh_song_end();
                     self.synth.delete_track(track);
                 }
@@ -601,14 +591,10 @@ impl RenderCore {
                 if from < count && to < count && from != to {
                     if from < to {
                         self.blocks[from..=to].rotate_left(1);
-                        self.block_lens[from..=to].rotate_left(1);
                         self.notes[from..=to].rotate_left(1);
-                        self.note_lens[from..=to].rotate_left(1);
                     } else {
                         self.blocks[to..=from].rotate_right(1);
-                        self.block_lens[to..=from].rotate_right(1);
                         self.notes[to..=from].rotate_right(1);
-                        self.note_lens[to..=from].rotate_right(1);
                     }
                     self.synth.move_track(from, to);
                 }
@@ -857,13 +843,13 @@ impl RenderCore {
             }
         };
         for track in 0..self.synth.track_count() {
-            for block in &self.blocks[track][..self.block_lens[track]] {
+            for block in self.track_blocks(track) {
                 if block.slot != NO_SLOT {
                     keep(inside(block.start_beats));
                     keep(inside(block.end_beats));
                 }
             }
-            let notes = &self.notes[track][..self.note_lens[track]];
+            let notes = self.track_notes(track);
             let first = notes.partition_point(|note| f64::from(note.start_beats) <= from_beats);
             keep(notes.get(first).and_then(|note| inside(note.start_beats)));
         }
@@ -876,7 +862,7 @@ impl RenderCore {
     fn start_notes(&mut self, from_beats: f64, to_beats: f64) {
         let frames_per_beat = self.transport.frames_per_beat();
         for track in 0..self.synth.track_count() {
-            let notes = &self.notes[track][..self.note_lens[track]];
+            let notes = self.notes[track].as_deref().unwrap_or(&[]);
             let first = notes.partition_point(|note| f64::from(note.start_beats) < from_beats);
             for note in notes[first..]
                 .iter()
@@ -901,10 +887,8 @@ impl RenderCore {
     fn start_blocks(&mut self, from_beats: f64, to_beats: f64) {
         let frames_per_beat = self.transport.frames_per_beat();
         for track in 0..self.synth.track_count() {
-            for (index, block) in self.blocks[track][..self.block_lens[track]]
-                .iter()
-                .enumerate()
-            {
+            let blocks = self.blocks[track].as_deref().unwrap_or(&[]);
+            for (index, block) in blocks.iter().enumerate() {
                 if block.slot == NO_SLOT {
                     continue;
                 }
@@ -973,20 +957,23 @@ impl RenderCore {
 
     /// How many blocks the audio side holds for `track`.
     pub fn block_count(&self, track: usize) -> usize {
-        self.block_lens.get(track).copied().unwrap_or(0)
+        self.blocks
+            .get(track)
+            .and_then(|b| b.as_ref())
+            .map_or(0, |b| b.len())
     }
 
     /// How many notes the audio side holds for `track`.
     pub fn note_count(&self, track: usize) -> usize {
-        self.note_lens.get(track).copied().unwrap_or(0)
+        self.notes
+            .get(track)
+            .and_then(|n| n.as_ref())
+            .map_or(0, |n| n.len())
     }
 
     /// The mirrored block at `index`, if it exists.
     pub fn block(&self, track: usize, index: usize) -> Option<&MirroredBlock> {
-        if index >= *self.block_lens.get(track)? {
-            return None;
-        }
-        self.blocks.get(track)?.get(index)
+        self.blocks.get(track)?.as_deref()?.get(index)
     }
 
     /// How many samples the pool currently holds.
@@ -1280,14 +1267,12 @@ mod tests {
     }
 
     #[test]
-    fn set_notes_keeps_at_most_max_notes() {
+    fn set_notes_keeps_unbounded_notes() {
         let song = Song::new();
         let mut core = RenderCore::new(&song, DEFAULT_SAMPLE_RATE);
-        let spans: Vec<(f32, f32)> = (0..MAX_NOTES + 10)
-            .map(|i| (i as f32, i as f32 + 0.5))
-            .collect();
+        let spans: Vec<(f32, f32)> = (0..2058).map(|i| (i as f32, i as f32 + 0.5)).collect();
         core.set_notes(0, notes(&spans));
-        assert_eq!(core.note_count(0), MAX_NOTES);
+        assert_eq!(core.note_count(0), 2058);
         core.set_notes(200, notes(&spans));
         assert_eq!(core.note_count(200), 0, "an out-of-range track is ignored");
     }
@@ -1770,15 +1755,14 @@ mod tests {
     }
 
     #[test]
-    fn set_blocks_keeps_at_most_max_blocks() {
+    fn set_blocks_keeps_unbounded_blocks() {
         let song = Song::new();
         let mut core = RenderCore::new(&song, DEFAULT_SAMPLE_RATE);
-        let spans: Vec<(f32, f32)> = (0..MAX_BLOCKS + 10)
-            .map(|i| (i as f32, i as f32 + 0.5))
-            .collect();
+        let spans: Vec<(f32, f32)> = (0..74).map(|i| (i as f32, i as f32 + 0.5)).collect();
         core.set_blocks(0, blocks(&spans));
-        assert_eq!(core.block_count(0), MAX_BLOCKS);
-        assert!(core.block(0, MAX_BLOCKS).is_none());
+        assert_eq!(core.block_count(0), 74);
+        assert!(core.block(0, 73).is_some());
+        assert!(core.block(0, 74).is_none());
     }
 
     #[test]

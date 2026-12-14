@@ -3,6 +3,7 @@ import {
 	peakOf,
 	triggerWindow,
 	voiceShape,
+	waveAreaPath,
 	wavePoints,
 	type VoiceParams
 } from './voice';
@@ -115,6 +116,17 @@ describe('scope helpers', () => {
 	});
 
 	test('wave points span the box with the centre line at rest', () => {
-		expect(wavePoints([0, 1, -1], 100, 50)).toBe('0,25 50,2.5 100,47.5');
+		expect(wavePoints([0, 1, -1], 100, 50)).toBe('0,25 50,5 100,45');
+	});
+
+	test('pulse width changes the high portion of a pulse wave', () => {
+		const shape = voiceShape(voice({ waveform: 'Pulse', pulseWidth: 0.5 }), 100);
+		expect(shape.filter((value) => value > 0).length).toBe(50);
+	});
+
+	test('waveAreaPath closes back to the centre line', () => {
+		const d = waveAreaPath([0, 1, 0], 100, 50);
+		expect(d.startsWith('M0,25 ')).toBe(true);
+		expect(d.endsWith('L100,25 Z')).toBe(true);
 	});
 });

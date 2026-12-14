@@ -435,9 +435,10 @@ describe('meterPercent', () => {
 		expect(Math.round(meterPercent(0.5))).toBe(90);
 	});
 
-	test('clips only at full scale', () => {
-		expect(meterClips(0.9)).toBe(false);
-		expect(meterClips(1)).toBe(true);
+	test('clips only above full scale', () => {
+		expect(meterClips(0.99)).toBe(false);
+		expect(meterClips(1)).toBe(false);
+		expect(meterClips(1.01)).toBe(true);
 	});
 });
 

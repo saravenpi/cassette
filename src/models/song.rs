@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::{MAX_BLOCKS, MAX_TRACKS};
+use crate::core::MAX_TRACKS;
 use crate::models::track::TrackKind;
 use crate::models::{Block, Effect, Instrument, MAX_START_BEATS, Track};
 use crate::utils::time::Tempo;
@@ -168,7 +168,7 @@ impl Song {
             self.tracks.truncate(MAX_TRACKS);
         }
         for (i, track) in self.tracks.iter_mut().enumerate() {
-            problems.extend(track.sanitize(MAX_BLOCKS)?);
+            problems.extend(track.sanitize(usize::MAX)?);
             if track.color_index.is_none() {
                 track.color_index = Some((i % 8) as u8);
             }

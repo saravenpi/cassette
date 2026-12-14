@@ -1,6 +1,9 @@
 import {
 	biquadGainDb,
+	clampBandQ,
 	computeCompositeCurve,
+	computeScopeSpectrum,
+	fineDragScale,
 	formatFreq,
 	freqToX,
 	gainToY,
@@ -15,6 +18,7 @@ interface Matchers {
 	toEqual(expected: unknown): void;
 	toBeCloseTo(expected: number, precision?: number): void;
 	toBeLessThan(expected: number): void;
+	toBeGreaterThan(expected: number): void;
 	toHaveLength(expected: number): void;
 	toContain(expected: string): void;
 }
@@ -113,5 +117,50 @@ describe('eqEight composite curve and unpacking', () => {
 		expect(formatFreq(1000)).toBe('1k');
 		expect(formatFreq(2500)).toBe('2.5k');
 		expect(formatFreq(10000)).toBe('10k');
+	});
+});
+
+describe('eqEight precision helpers and scope spectrum', () => {
+	it('clamps band Q within valid range and rounds to 2 decimals', () => {
+		expect(clampBandQ(0.01)).toBe(0.1);
+		expect(clampBandQ(25)).toBe(10);
+		expect(clampBandQ(1.236)).toBe(1.24);
+		expect(clampBandQ(Number.NaN)).toBe(1);
+	});
+
+	it('returns fine drag scale when shift is held', () => {
+		expect(fineDragScale(true)).toBe(0.15);
+		expect(fineDragScale(false)).toBe(1);
+	});
+
+	it('returns zeros for silence or empty frames', () => {
+		const empty = computeScopeSpectrum([], 44100, 36);
+		expect(empty).toHaveLength(36);
+		for (const v of empty) {
+			expect(v).toBe(0);
+		}
+
+		const silence = computeScopeSpectrum(new Array(512).fill(0), 44100, 36);
+		expect(silence).toHaveLength(36);
+		for (const v of silence) {
+			expect(v).toBe(0);
+		}
+	});
+
+	it('peaks near 1 kHz bin for a 1 kHz sine wave', () => {
+		const sampleRate = 44100;
+		const frames = Array.from({ length: 512 }, (_, i) => Math.sin((2 * Math.PI * 1000 * i) / sampleRate));
+		const bins = computeScopeSpectrum(frames, sampleRate, 36);
+		expect(bins).toHaveLength(36);
+
+		let peakIndex = 0;
+		for (let i = 1; i < bins.length; i++) {
+			if (bins[i] > bins[peakIndex]) peakIndex = i;
+		}
+
+		expect(peakIndex === 19 || peakIndex === 20).toBe(true);
+		expect(bins[peakIndex]).toBeGreaterThan(0.8);
+		expect(bins[0]).toBeLessThan(0.25);
+		expect(bins[35]).toBeLessThan(0.25);
 	});
 });

@@ -1,0 +1,4 @@
+kind: app
+preset: facile
+gate:
+  disable: [lighthouse]

@@ -8,7 +8,6 @@
 use super::App;
 use crate::core::render::{MirroredBlock, MirroredNote};
 use crate::core::sample::NO_SLOT;
-use crate::core::{MAX_BLOCKS, MAX_NOTES};
 use crate::models::{Block, Note, TrackKind, arpeggiate};
 use crate::ui::view::Cursor;
 
@@ -267,12 +266,10 @@ impl App {
 
     /// Flatten one lane's notes for the audio thread: absolute beats, MIDI
     /// blocks only, each note cut at its block's end and a note that starts at
-    /// or past the end dropped, run through the track's arpeggiator, sorted by
-    /// start and capped at [`MAX_NOTES`].
+    /// or past the end dropped, run through the track's arpeggiator, and sorted
+    /// by start.
     pub(crate) fn mirror_notes(&self, track: usize) -> Vec<MirroredNote> {
-        let mut notes = self.lane_notes(track);
-        notes.truncate(MAX_NOTES);
-        notes
+        self.lane_notes(track)
     }
 
     /// [`Self::mirror_notes`] before the cap.
@@ -338,11 +335,7 @@ impl App {
     /// edit, which leaves the blocks as they were.
     pub(crate) fn push_notes(&mut self, track: usize) {
         self.touch_notes(track);
-        let mut notes = self.lane_notes(track);
-        if notes.len() > MAX_NOTES {
-            self.status = format!("track {} plays only its first {MAX_NOTES} notes", track + 1);
-            notes.truncate(MAX_NOTES);
-        }
+        let notes = self.lane_notes(track);
         if !self.engine.set_notes(track, notes) {
             self.resync_pending = true;
         }
@@ -385,13 +378,9 @@ impl App {
         Some(track_index)
     }
 
-    /// Whether a track can take one more block, setting the status when not.
-    pub(crate) fn has_room(&mut self, track: usize) -> bool {
-        if self.song.tracks[track].blocks.len() < MAX_BLOCKS {
-            return true;
-        }
-        self.status = format!("track {} is already at {MAX_BLOCKS} blocks", track + 1);
-        false
+    /// Whether a track can take one more block.
+    pub(crate) fn has_room(&mut self, _track: usize) -> bool {
+        true
     }
 
     /// Seconds one beat lasts at the song's tempo.
@@ -474,20 +463,12 @@ mod tests {
     }
 
     #[test]
-    fn a_track_refuses_to_grow_past_its_block_ceiling() {
+    fn a_track_can_grow_past_sixty_four_blocks() {
         let mut app = headless_app();
-        for _ in 0..MAX_BLOCKS {
+        for _ in 0..75 {
             app.handle(Event::AddBlock);
         }
-        assert_eq!(app.song.tracks[0].blocks.len(), MAX_BLOCKS);
-
-        app.handle(Event::AddBlock);
-        assert_eq!(
-            app.song.tracks[0].blocks.len(),
-            MAX_BLOCKS,
-            "the song must not outgrow the audio-side mirror"
-        );
-        assert!(app.status.contains("blocks"), "status: {}", app.status);
+        assert_eq!(app.song.tracks[0].blocks.len(), 75);
     }
 
     #[test]
@@ -735,14 +716,17 @@ mod tests {
     }
 
     #[test]
-    fn the_note_mirror_stops_at_its_ceiling() {
+    fn the_note_mirror_keeps_all_notes_past_2048() {
         let mut app = headless_app();
         for index in 0..5 {
             let mut block = Block::new("b", TrackKind::Midi, index as f32 * 8.0, 8.0, "");
             block.notes = vec![note(60, 0.0, 1.0); crate::models::MAX_NOTES_PER_BLOCK];
             app.song.tracks[0].insert_block(block);
         }
-        assert_eq!(app.mirror_notes(0).len(), MAX_NOTES);
+        assert_eq!(
+            app.mirror_notes(0).len(),
+            5 * crate::models::MAX_NOTES_PER_BLOCK
+        );
     }
 
     #[test]

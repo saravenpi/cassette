@@ -13,8 +13,8 @@
 	import { envelopePoints, rangePercent } from '$lib/geometry';
 	import { session } from '$lib/session.svelte';
 	import type { Voice } from '$lib/session.svelte';
-	import type { OscillatorShape, ParamSpecView, TrackView } from '$lib/wire';
-	import { normalize, peakOf, SILENCE, triggerWindow, voiceShape, wavePoints } from '$lib/voice';
+	import type { FilterMode, LfoTarget, OscillatorShape, ParamSpecView, TrackView } from '$lib/wire';
+	import { normalize, peakOf, SILENCE, triggerWindow, voiceShape, waveAreaPath, wavePoints } from '$lib/voice';
 	import Knob from './Knob.svelte';
 
 	const CUTOFF_SPEC: ParamSpecView = {
@@ -57,17 +57,157 @@
 		choices: []
 	};
 
+	const FILTER_ENV_SPEC: ParamSpecView = {
+		name: 'F.Env',
+		min: 0,
+		max: 8,
+		default: 0,
+		unit: 'ratio',
+		log: false,
+		choices: []
+	};
+
+	const PW_SPEC: ParamSpecView = {
+		name: 'PW',
+		min: 0.05,
+		max: 0.95,
+		default: 0.25,
+		unit: 'percent',
+		log: false,
+		choices: []
+	};
+
+	const UNISON_SPEC: ParamSpecView = {
+		name: 'Unison',
+		min: 0,
+		max: 6,
+		default: 0,
+		unit: 'choice',
+		log: false,
+		choices: ['1', '2', '3', '4', '5', '6', '7']
+	};
+
+	const SPREAD_SPEC: ParamSpecView = {
+		name: 'Spread',
+		min: 0,
+		max: 1,
+		default: 0,
+		unit: 'percent',
+		log: false,
+		choices: []
+	};
+
+	const GLIDE_SPEC: ParamSpecView = {
+		name: 'Glide',
+		min: 0,
+		max: 1000,
+		default: 0,
+		unit: 'milliseconds',
+		log: false,
+		choices: []
+	};
+
+	const FM_RATIO_SPEC: ParamSpecView = {
+		name: 'FM Rat',
+		min: 0.01,
+		max: 32,
+		default: 1,
+		unit: 'ratio',
+		log: true,
+		choices: []
+	};
+
+	const FM_INDEX_SPEC: ParamSpecView = {
+		name: 'FM Idx',
+		min: 0,
+		max: 10,
+		default: 0,
+		unit: 'ratio',
+		log: false,
+		choices: []
+	};
+
+	const OSC2_LEVEL_SPEC: ParamSpecView = {
+		name: 'Level',
+		min: 0,
+		max: 1,
+		default: 0,
+		unit: 'percent',
+		log: false,
+		choices: []
+	};
+
+	const OSC2_OCT_SPEC: ParamSpecView = {
+		name: 'Oct',
+		min: 0,
+		max: 6,
+		default: 3,
+		unit: 'choice',
+		log: false,
+		choices: ['-3', '-2', '-1', '0', '+1', '+2', '+3']
+	};
+
+	const OSC2_DETUNE_SPEC: ParamSpecView = {
+		name: 'Fine',
+		min: 0,
+		max: 100,
+		default: 50,
+		unit: 'choice',
+		log: false,
+		choices: Array.from({ length: 101 }, (_, i) => `${i - 50} ct`)
+	};
+
+	const LFO_RATE_SPEC: ParamSpecView = {
+		name: 'Rate',
+		min: 0.1,
+		max: 20,
+		default: 2,
+		unit: 'hertz',
+		log: true,
+		choices: []
+	};
+
+	const LFO_DEPTH_SPEC: ParamSpecView = {
+		name: 'Depth',
+		min: 0,
+		max: 1,
+		default: 0,
+		unit: 'percent',
+		log: false,
+		choices: []
+	};
+
 	const SHAPES: OscillatorShape[] = ['sine', 'square', 'saw', 'triangle', 'pulse', 'noise'];
+	const FILTER_MODES: { id: FilterMode; label: string }[] = [
+		{ id: 'lowPass', label: 'LP' },
+		{ id: 'highPass', label: 'HP' },
+		{ id: 'bandPass', label: 'BP' }
+	];
+	const LFO_TARGETS: { id: LfoTarget; label: string }[] = [
+		{ id: 'off', label: 'Off' },
+		{ id: 'pitch', label: 'Pitch' },
+		{ id: 'cutoff', label: 'Cutoff' },
+		{ id: 'pwm', label: 'PWM' }
+	];
 
 	const WIDTH = 240;
-	const HEIGHT = 52;
+	const HEIGHT = 64;
 	const SUSTAIN_WIDTH = 72;
 	const DEFAULT_GAIN = 0.45;
 	const SCOPE_WINDOW = 512;
 	const TONE_SETTLE_MS = 300;
 
-	const SLIDERS: { id: keyof Voice; label: string; min: number; max: number; step: number; unit: string; default: number }[] =
-		[
+	type SliderSpec = {
+		id: keyof Voice;
+		label: string;
+		min: number;
+		max: number;
+		step: number;
+		unit: string;
+		default: number;
+	};
+
+	const SLIDERS: SliderSpec[] = [
 			{ id: 'gain', label: 'Gain', min: 0, max: 1, step: 0.01, unit: '', default: 0.45 },
 			{ id: 'octave', label: 'Octave', min: -3, max: 3, step: 1, unit: '', default: 0 },
 			{ id: 'attack', label: 'Attack', min: 0, max: 2, step: 0.005, unit: 's', default: 0.01 },
@@ -93,12 +233,53 @@
 		release: 0.15
 	});
 
+	type SynthState = {
+		unison: number;
+		unisonSpread: number;
+		filterMode: FilterMode;
+		filterEnv: number;
+		fmRatio: number;
+		fmIndex: number;
+		pulseWidth: number;
+		glide: number;
+		osc2Waveform: OscillatorShape;
+		osc2Octave: number;
+		osc2Detune: number;
+		osc2Level: number;
+		lfoRate: number;
+		lfoDepth: number;
+		lfoTarget: LfoTarget;
+	};
+
 	let tone = $state<Pick<TrackView, 'cutoff' | 'resonance' | 'detune' | 'sub'> | null>(null);
+	let synth = $state<SynthState | null>(null);
 	let toneSettle: ReturnType<typeof setTimeout> | null = null;
+	let synthSettle: ReturnType<typeof setTimeout> | null = null;
 	let scopeFrames = $state.raw<number[] | null>(null);
 
+	function synthFromTrack(t: TrackView): SynthState {
+		return {
+			unison: t.unison,
+			unisonSpread: t.unisonSpread ?? 0,
+			filterMode: t.filterMode ?? 'lowPass',
+			filterEnv: t.filterEnv ?? 0,
+			fmRatio: t.fmRatio,
+			fmIndex: t.fmIndex,
+			pulseWidth: t.pulseWidth ?? 0.25,
+			glide: t.glide ?? 0,
+			osc2Waveform: (t.osc2Waveform ?? 'sine').toLowerCase() as OscillatorShape,
+			osc2Octave: t.osc2Octave ?? 0,
+			osc2Detune: t.osc2Detune ?? 0,
+			osc2Level: t.osc2Level ?? 0,
+			lfoRate: t.lfoRate ?? 2,
+			lfoDepth: t.lfoDepth ?? 0,
+			lfoTarget: t.lfoTarget ?? 'off'
+		};
+	}
+
 	const shownTone = $derived(tone ?? track);
-	const shape = $derived(voiceShape({ ...track, ...shownTone }));
+	const shownSynth = $derived(synth ?? synthFromTrack(track));
+	const shape = $derived(voiceShape({ ...track, ...shownTone, ...shownSynth }));
 	const live = $derived(
 		session.snapshot?.playing === true && session.snapshot.cursor.track === index
 	);
@@ -107,7 +288,9 @@
 		const window = triggerWindow(scopeFrames, SCOPE_WINDOW);
 		return peakOf(window) > SILENCE ? normalize(window) : null;
 	});
-	const wave = $derived(wavePoints(scopeWave ?? shape, WIDTH, HEIGHT));
+	const activeWave = $derived(scopeWave ?? shape);
+	const wave = $derived(wavePoints(activeWave, WIDTH, HEIGHT));
+	const waveArea = $derived(waveAreaPath(activeWave, WIDTH, HEIGHT));
 
 	$effect(() => {
 		if (!live) {
@@ -136,8 +319,22 @@
 		};
 	});
 
-	$effect(() => () => {
-		if (toneSettle !== null) clearTimeout(toneSettle);
+	$effect(() => {
+		void index;
+		tone = null;
+		synth = null;
+		if (toneSettle !== null) {
+			clearTimeout(toneSettle);
+			toneSettle = null;
+		}
+		if (synthSettle !== null) {
+			clearTimeout(synthSettle);
+			synthSettle = null;
+		}
+		return () => {
+			if (toneSettle !== null) clearTimeout(toneSettle);
+			if (synthSettle !== null) clearTimeout(synthSettle);
+		};
 	});
 
 	const envelope = $derived(
@@ -236,6 +433,17 @@
 		}, TONE_SETTLE_MS);
 		session.queueInstrumentTone(index, cutoff, resonance, detune, sub);
 	}
+
+	function onSynthChange(patch: Partial<SynthState>): void {
+		const next: SynthState = { ...shownSynth, ...patch };
+		synth = next;
+		if (synthSettle !== null) clearTimeout(synthSettle);
+		synthSettle = setTimeout(() => {
+			synth = null;
+			synthSettle = null;
+		}, TONE_SETTLE_MS);
+		session.dispatch({ setInstrumentSynth: { track: index, ...next } });
+	}
 </script>
 
 <div class="voice">
@@ -266,6 +474,7 @@
 			aria-label={scopeWave ? 'Live scope of the instrument' : 'One cycle of the oscillator'}
 		>
 			<line class="guide" x1="0" x2={WIDTH} y1={HEIGHT / 2} y2={HEIGHT / 2} />
+			<path class="wave-fill" d={waveArea} />
 			<polyline points={wave} />
 		</svg>
 		<h3 class="eyebrow">Envelope</h3>
@@ -318,37 +527,194 @@
 		{/each}
 	</div>
 
-	<div class="tone-section">
-		<h3 class="eyebrow">Tone</h3>
-		<div class="tone-knobs" role="group" aria-label="Tone of {track.name}">
-			<Knob
-				spec={CUTOFF_SPEC}
-				value={track.cutoff}
-				label="Cutoff of {track.name}"
-				onbegin={() => session.dispatch('checkpoint')}
-				oninput={(val) => onToneChange('cutoff', val)}
-			/>
-			<Knob
-				spec={RESONANCE_SPEC}
-				value={track.resonance}
-				label="Resonance of {track.name}"
-				onbegin={() => session.dispatch('checkpoint')}
-				oninput={(val) => onToneChange('resonance', val)}
-			/>
-			<Knob
-				spec={DETUNE_SPEC}
-				value={track.detune}
-				label="Detune of {track.name}"
-				onbegin={() => session.dispatch('checkpoint')}
-				oninput={(val) => onToneChange('detune', val)}
-			/>
-			<Knob
-				spec={SUB_SPEC}
-				value={track.sub}
-				label="Sub oscillator of {track.name}"
-				onbegin={() => session.dispatch('checkpoint')}
-				oninput={(val) => onToneChange('sub', val)}
-			/>
+	<div class="synth-panels">
+		<div class="synth-group">
+			<div class="group-head">
+				<h3 class="eyebrow">Filter &amp; Tone</h3>
+				<div class="seg" role="group" aria-label="Filter mode of {track.name}">
+					{#each FILTER_MODES as mode (mode.id)}
+						<button
+							type="button"
+							class="shape-btn"
+							aria-pressed={shownSynth.filterMode === mode.id}
+							onclick={() => {
+								session.dispatch('checkpoint');
+								onSynthChange({ filterMode: mode.id });
+							}}
+						>
+							{mode.label}
+						</button>
+					{/each}
+				</div>
+			</div>
+			<div class="tone-knobs" role="group" aria-label="Tone of {track.name}">
+				<Knob
+					spec={CUTOFF_SPEC}
+					value={shownTone.cutoff}
+					label="Cutoff of {track.name}"
+					onbegin={() => session.dispatch('checkpoint')}
+					oninput={(val) => onToneChange('cutoff', val)}
+				/>
+				<Knob
+					spec={RESONANCE_SPEC}
+					value={shownTone.resonance}
+					label="Resonance of {track.name}"
+					onbegin={() => session.dispatch('checkpoint')}
+					oninput={(val) => onToneChange('resonance', val)}
+				/>
+				<Knob
+					spec={FILTER_ENV_SPEC}
+					value={shownSynth.filterEnv}
+					label="Filter envelope of {track.name}"
+					onbegin={() => session.dispatch('checkpoint')}
+					oninput={(val) => onSynthChange({ filterEnv: val })}
+				/>
+				<Knob
+					spec={SUB_SPEC}
+					value={shownTone.sub}
+					label="Sub oscillator of {track.name}"
+					onbegin={() => session.dispatch('checkpoint')}
+					oninput={(val) => onToneChange('sub', val)}
+				/>
+				<Knob
+					spec={PW_SPEC}
+					value={shownSynth.pulseWidth}
+					label="Pulse width of {track.name}"
+					onbegin={() => session.dispatch('checkpoint')}
+					oninput={(val) => onSynthChange({ pulseWidth: val })}
+				/>
+			</div>
+		</div>
+
+		<div class="synth-group">
+			<h3 class="eyebrow">Voice &amp; FM</h3>
+			<div class="tone-knobs" role="group" aria-label="Unison and FM of {track.name}">
+				<Knob
+					spec={UNISON_SPEC}
+					value={shownSynth.unison - 1}
+					label="Unison voices of {track.name}"
+					onbegin={() => session.dispatch('checkpoint')}
+					oninput={(val) => onSynthChange({ unison: Math.round(val) + 1 })}
+				/>
+				<Knob
+					spec={DETUNE_SPEC}
+					value={shownTone.detune}
+					label="Detune of {track.name}"
+					onbegin={() => session.dispatch('checkpoint')}
+					oninput={(val) => onToneChange('detune', val)}
+				/>
+				<Knob
+					spec={SPREAD_SPEC}
+					value={shownSynth.unisonSpread}
+					label="Unison spread of {track.name}"
+					onbegin={() => session.dispatch('checkpoint')}
+					oninput={(val) => onSynthChange({ unisonSpread: val })}
+				/>
+				<Knob
+					spec={GLIDE_SPEC}
+					value={shownSynth.glide * 1000}
+					label="Glide of {track.name}"
+					onbegin={() => session.dispatch('checkpoint')}
+					oninput={(val) => onSynthChange({ glide: val / 1000 })}
+				/>
+				<Knob
+					spec={FM_RATIO_SPEC}
+					value={shownSynth.fmRatio}
+					label="FM ratio of {track.name}"
+					onbegin={() => session.dispatch('checkpoint')}
+					oninput={(val) => onSynthChange({ fmRatio: val })}
+				/>
+				<Knob
+					spec={FM_INDEX_SPEC}
+					value={shownSynth.fmIndex}
+					label="FM index of {track.name}"
+					onbegin={() => session.dispatch('checkpoint')}
+					oninput={(val) => onSynthChange({ fmIndex: val })}
+				/>
+			</div>
+		</div>
+
+		<div class="synth-row">
+			<div class="synth-group">
+				<div class="group-head">
+					<h3 class="eyebrow">Osc B</h3>
+					<div class="seg" role="group" aria-label="Oscillator B of {track.name}">
+						{#each SHAPES as shape (shape)}
+							<button
+								type="button"
+								class="shape-btn"
+								aria-pressed={shownSynth.osc2Waveform === shape}
+								onclick={() => {
+									session.dispatch('checkpoint');
+									onSynthChange({ osc2Waveform: shape });
+								}}
+							>
+								{shape.slice(0, 3)}
+							</button>
+						{/each}
+					</div>
+				</div>
+				<div class="tone-knobs">
+					<Knob
+						spec={OSC2_LEVEL_SPEC}
+						value={shownSynth.osc2Level}
+						label="Oscillator B level of {track.name}"
+						onbegin={() => session.dispatch('checkpoint')}
+						oninput={(val) => onSynthChange({ osc2Level: val })}
+					/>
+					<Knob
+						spec={OSC2_OCT_SPEC}
+						value={shownSynth.osc2Octave + 3}
+						label="Oscillator B octave of {track.name}"
+						onbegin={() => session.dispatch('checkpoint')}
+						oninput={(val) => onSynthChange({ osc2Octave: Math.round(val) - 3 })}
+					/>
+					<Knob
+						spec={OSC2_DETUNE_SPEC}
+						value={Math.round(shownSynth.osc2Detune) + 50}
+						label="Oscillator B detune of {track.name}"
+						onbegin={() => session.dispatch('checkpoint')}
+						oninput={(val) => onSynthChange({ osc2Detune: Math.round(val) - 50 })}
+					/>
+				</div>
+			</div>
+
+			<div class="synth-group">
+				<div class="group-head">
+					<h3 class="eyebrow">LFO</h3>
+					<div class="seg" role="group" aria-label="LFO target of {track.name}">
+						{#each LFO_TARGETS as target (target.id)}
+							<button
+								type="button"
+								class="shape-btn"
+								aria-pressed={shownSynth.lfoTarget === target.id}
+								onclick={() => {
+									session.dispatch('checkpoint');
+									onSynthChange({ lfoTarget: target.id });
+								}}
+							>
+								{target.label}
+							</button>
+						{/each}
+					</div>
+				</div>
+				<div class="tone-knobs">
+					<Knob
+						spec={LFO_RATE_SPEC}
+						value={shownSynth.lfoRate}
+						label="LFO rate of {track.name}"
+						onbegin={() => session.dispatch('checkpoint')}
+						oninput={(val) => onSynthChange({ lfoRate: val })}
+					/>
+					<Knob
+						spec={LFO_DEPTH_SPEC}
+						value={shownSynth.lfoDepth}
+						label="LFO depth of {track.name}"
+						onbegin={() => session.dispatch('checkpoint')}
+						oninput={(val) => onSynthChange({ lfoDepth: val })}
+					/>
+				</div>
+			</div>
 		</div>
 	</div>
 </div>
@@ -356,7 +722,7 @@
 <style>
 	.voice {
 		display: grid;
-		grid-template-columns: 180px 240px auto;
+		grid-template-columns: 180px 220px auto;
 		gap: 16px;
 		align-items: start;
 	}
@@ -381,15 +747,45 @@
 		background: var(--green);
 	}
 
-	.tone-section {
+	.synth-panels {
 		display: flex;
 		flex-direction: column;
+		gap: 10px;
+	}
+
+	.synth-row {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 16px;
+		align-items: flex-start;
+	}
+
+	.synth-group {
+		display: flex;
+		flex-direction: column;
+	}
+
+	.group-head {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		margin-bottom: 6px;
+	}
+
+	.group-head .eyebrow {
+		margin: 0;
+	}
+
+	.seg {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 2px;
 	}
 
 	.tone-knobs {
 		display: flex;
 		align-items: flex-start;
-		gap: 8px;
+		gap: 6px;
 	}
 
 	.preset {
@@ -418,6 +814,7 @@
 
 	.envelope {
 		display: block;
+		overflow: hidden;
 		margin-bottom: 10px;
 		width: 100%;
 		height: 64px;
@@ -431,10 +828,18 @@
 		vector-effect: non-scaling-stroke;
 	}
 
+	.wave-fill {
+		fill: var(--green);
+		fill-opacity: 0.12;
+		stroke: none;
+	}
+
 	.envelope polyline {
 		fill: none;
 		stroke: var(--green);
 		stroke-width: 1.5;
+		stroke-linejoin: round;
+		stroke-linecap: round;
 		vector-effect: non-scaling-stroke;
 	}
 

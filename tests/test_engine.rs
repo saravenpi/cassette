@@ -279,12 +279,16 @@ fn a_mirrored_note_sounds_at_its_start() {
 /// transport never reaches fails here and not only in the unit tests.
 #[test]
 fn a_dropped_sample_reaches_the_meter_end_to_end() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/cassette-mix.wav");
+    let file_path = std::env::temp_dir().join("cassette_test_dropped_sample.wav");
+    let frames = vec![0.5f32; 44_100 * 2 * 2];
+    cassette::core::wav::encode_pcm16(&file_path, &frames, 2, 44_100)
+        .expect("encoding temp sample should succeed");
+    let path = file_path.to_string_lossy().into_owned();
     let mut app = cassette::app::App::new_silent().expect("silent app should build");
 
     app.submit(cassette::events::Event::ImportSample {
         track: 0,
-        path: path.to_string(),
+        path: path.clone(),
         start_beats: 0.0,
     });
     let state = app.ui_state();
@@ -309,6 +313,7 @@ fn a_dropped_sample_reaches_the_meter_end_to_end() {
         sleep(Duration::from_millis(10));
         level = app.ui_state().tracks[0].level;
     }
+    let _ = std::fs::remove_file(&file_path);
     assert!(
         level > 0.01,
         "the dropped sample should be audible, the meter read {level}"
