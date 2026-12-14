@@ -101,9 +101,9 @@ impl App {
         let length_beats = end_beats - start_beats;
         let seconds_per_beat = self.seconds_per_beat();
         let mut lanes = Vec::with_capacity(last_track - first_track + 1);
-        for track_idx in first_track..=last_track {
+        for track in &self.song.tracks[first_track..=last_track] {
             lanes.push(extract_lane(
-                &self.song.tracks[track_idx],
+                track,
                 start_beats,
                 end_beats,
                 seconds_per_beat,
@@ -145,8 +145,6 @@ impl App {
                 .blocks
                 .retain(|b| b.end_beats() <= start_beats || b.start_beats >= end_beats);
             self.push_mirror(track_idx);
-            self.push_notes(track_idx);
-            self.touch_notes(track_idx);
         }
         self.garbage_collect_samples();
         let track_count = last_track - first_track + 1;
@@ -235,8 +233,6 @@ impl App {
             }
 
             self.push_mirror(target_track);
-            self.push_notes(target_track);
-            self.touch_notes(target_track);
         }
 
         if dropped_lanes > 0 {
@@ -265,9 +261,9 @@ impl App {
         let seconds_per_beat = self.seconds_per_beat();
 
         let mut lanes = Vec::with_capacity(last_track - first_track + 1);
-        for track_idx in first_track..=last_track {
+        for track in &self.song.tracks[first_track..=last_track] {
             lanes.push(extract_lane(
-                &self.song.tracks[track_idx],
+                track,
                 start_beats,
                 end_beats,
                 seconds_per_beat,
@@ -304,8 +300,6 @@ impl App {
             }
 
             self.push_mirror(target_track);
-            self.push_notes(target_track);
-            self.touch_notes(target_track);
         }
 
         let track_count = last_track - first_track + 1;

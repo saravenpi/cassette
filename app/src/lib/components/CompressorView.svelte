@@ -173,6 +173,23 @@
 		window.removeEventListener('pointercancel', stopKneeDrag);
 	}
 
+	function onKneeKeyDown(event: KeyboardEvent): void {
+		const step = event.shiftKey ? 0.5 : 1;
+		let next: number | null = null;
+		if (event.key === 'ArrowRight' || event.key === 'ArrowUp') next = threshold + step;
+		else if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') next = threshold - step;
+		else if (event.key === 'PageUp') next = threshold + 6;
+		else if (event.key === 'PageDown') next = threshold - 6;
+		else if (event.key === 'Home') next = MIN_DB;
+		else if (event.key === 'End') next = MAX_DB;
+		if (next === null) return;
+		event.preventDefault();
+		event.stopPropagation();
+		if (!event.repeat) session.dispatch('checkpoint');
+		const clamped = Number(Math.max(MIN_DB, Math.min(MAX_DB, next)).toFixed(1));
+		session.queueEffectParam(index, at, 0, clamped);
+	}
+
 	function onSidechainChange(event: Event): void {
 		const raw = (event.currentTarget as HTMLSelectElement).value;
 		const source = raw === '' ? null : Number(raw);
@@ -234,8 +251,11 @@
 							role="slider"
 							tabindex="0"
 							aria-label="Compressor threshold"
+							aria-valuemin={MIN_DB}
+							aria-valuemax={MAX_DB}
 							aria-valuenow={threshold}
 							onpointerdown={onKneeDown}
+							onkeydown={onKneeKeyDown}
 						/>
 						<text x="4" y="10" class="vis-caption">TRANSFER</text>
 					</svg>

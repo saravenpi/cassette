@@ -74,6 +74,7 @@ fn encode(samples: &[f32], bytes: &mut Vec<u8>) {
 struct PcmSink {
     data: Option<SyncSender<Vec<u8>>>,
     free: Receiver<Vec<u8>>,
+    free_tx: Sender<Vec<u8>>,
     dropped: Arc<AtomicU64>,
     broken: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -90,6 +91,7 @@ impl PcmSink {
         for _ in 0..QUEUE_CHUNKS {
             let _ = free_tx.send(Vec::with_capacity(CHUNK_FRAMES * 2 * size_of::<f32>()));
         }
+        let free_return = free_tx.clone();
         let broken = Arc::new(AtomicBool::new(false));
         let writer_broken = broken.clone();
         let handle = thread::Builder::new()
@@ -99,6 +101,7 @@ impl PcmSink {
         Ok(Self {
             data: Some(data_tx),
             free: free_rx,
+            free_tx: free_return,
             dropped,
             broken,
             handle: Some(handle),
@@ -118,7 +121,10 @@ impl PcmSink {
             return false;
         };
         encode(samples, &mut bytes);
-        if data.try_send(bytes).is_err() {
+        if let Err(mpsc::TrySendError::Full(bytes) | mpsc::TrySendError::Disconnected(bytes)) =
+            data.try_send(bytes)
+        {
+            let _ = self.free_tx.send(bytes);
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -724,7 +730,7 @@ mod cpal_backend {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{SampleFormat, StreamConfig};
 
-    /// Largest callback we will render into; larger callbacks are truncated.
+    /// Maximum frames rendered per chunk into the scratch buffer.
     const MAX_CALLBACK_FRAMES: usize = 4096;
 
     /// Direct device output through cpal.
@@ -799,24 +805,30 @@ mod cpal_backend {
                 .build_output_stream(
                     &self.config,
                     move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
-                        let frames = (out.len() / channels).min(MAX_CALLBACK_FRAMES);
-                        let stereo = &mut scratch[..frames * 2];
-                        render(stereo);
-                        for frame in 0..frames {
-                            let left = stereo[frame * 2];
-                            let right = stereo[frame * 2 + 1];
-                            for channel in 0..channels {
-                                let value = match channel {
-                                    0 => left,
-                                    1 => right,
-                                    _ => 0.0,
-                                };
-                                out[frame * channels + channel] = T::from_sample(value);
+                        let total_frames = out.len() / channels;
+                        let mut done = 0;
+                        while done < total_frames {
+                            let frames = (total_frames - done).min(MAX_CALLBACK_FRAMES);
+                            let stereo = &mut scratch[..frames * 2];
+                            render(stereo);
+                            for frame in 0..frames {
+                                let left = stereo[frame * 2];
+                                let right = stereo[frame * 2 + 1];
+                                let base = (done + frame) * channels;
+                                for channel in 0..channels {
+                                    let value = match channel {
+                                        0 => left,
+                                        1 => right,
+                                        _ => 0.0,
+                                    };
+                                    out[base + channel] = T::from_sample(value);
+                                }
                             }
+                            done += frames;
                         }
-                        out[frames * channels..].fill(T::EQUILIBRIUM);
+                        out[total_frames * channels..].fill(T::EQUILIBRIUM);
                     },
-                    |err| eprintln!("[audio] stream error: {err}"),
+                    |_err| {},
                     None,
                 )
                 .map_err(|e| anyhow!("failed to build stream: {e}"))?;
@@ -909,9 +921,8 @@ pub fn list_audio_devices() -> AudioDeviceList {
 /// Active audio input recording session running on a dedicated thread.
 pub struct AudioInputRecorder {
     stop_tx: Option<Sender<()>>,
-    samples: Arc<Mutex<Vec<f32>>>,
     sample_rate: u32,
-    handle: Option<JoinHandle<()>>,
+    handle: Option<JoinHandle<Vec<f32>>>,
 }
 
 impl AudioInputRecorder {
@@ -923,8 +934,6 @@ impl AudioInputRecorder {
             let wanted = device_name
                 .filter(|s| !s.is_empty() && *s != "default")
                 .map(str::to_owned);
-            let samples = Arc::new(Mutex::new(Vec::with_capacity(48_000 * 10)));
-            let samples_clone = samples.clone();
             let (ready_tx, ready_rx) = mpsc::channel::<Result<u32>>();
             let (stop_tx, stop_rx) = mpsc::channel::<()>();
 
@@ -949,83 +958,70 @@ impl AudioInputRecorder {
                     };
                     let Some(device) = device else {
                         let _ = ready_tx.send(Err(anyhow!("no audio input device available")));
-                        return;
+                        return Vec::new();
                     };
                     let supported = match device.default_input_config() {
                         Ok(c) => c,
                         Err(e) => {
                             let _ = ready_tx.send(Err(anyhow!("no input config: {e}")));
-                            return;
+                            return Vec::new();
                         }
                     };
                     let format = supported.sample_format();
                     let config: cpal::StreamConfig = supported.config();
                     let sr = config.sample_rate.0;
                     let channels = (config.channels as usize).max(1);
-
-                    let push_mono = move |mono_slice: &[f32]| {
-                        if let Ok(mut guard) = samples_clone.lock() {
-                            guard.extend_from_slice(mono_slice);
-                        }
-                    };
+                    let ring_capacity = (sr as usize * 4).max(65_536);
+                    let (mut prod, mut cons) = rtrb::RingBuffer::<f32>::new(ring_capacity);
 
                     let stream_res = match format {
                         cpal::SampleFormat::F32 => {
-                            let push = push_mono.clone();
+                            let inv = 1.0 / channels as f32;
                             device.build_input_stream(
                                 &config,
                                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                                    let mut chunk = Vec::with_capacity(data.len() / channels + 1);
                                     for frame in data.chunks(channels) {
                                         let sum: f32 = frame.iter().copied().sum();
-                                        chunk.push(sum / channels as f32);
+                                        let _ = prod.push(sum * inv);
                                     }
-                                    push(&chunk);
                                 },
-                                |err| eprintln!("[audio-in] stream error: {err}"),
+                                |_err| {},
                                 None,
                             )
                         }
                         cpal::SampleFormat::I16 => {
-                            let push = push_mono.clone();
+                            let inv = 1.0 / (32_768.0 * channels as f32);
                             device.build_input_stream(
                                 &config,
                                 move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                                    let mut chunk = Vec::with_capacity(data.len() / channels + 1);
                                     for frame in data.chunks(channels) {
-                                        let sum: f32 =
-                                            frame.iter().map(|&s| f32::from(s) / 32_768.0).sum();
-                                        chunk.push(sum / channels as f32);
+                                        let sum: f32 = frame.iter().map(|&s| f32::from(s)).sum();
+                                        let _ = prod.push(sum * inv);
                                     }
-                                    push(&chunk);
                                 },
-                                |err| eprintln!("[audio-in] stream error: {err}"),
+                                |_err| {},
                                 None,
                             )
                         }
                         cpal::SampleFormat::U16 => {
-                            let push = push_mono;
+                            let inv = 1.0 / (32_768.0 * channels as f32);
                             device.build_input_stream(
                                 &config,
                                 move |data: &[u16], _: &cpal::InputCallbackInfo| {
-                                    let mut chunk = Vec::with_capacity(data.len() / channels + 1);
                                     for frame in data.chunks(channels) {
-                                        let sum: f32 = frame
-                                            .iter()
-                                            .map(|&s| (f32::from(s) - 32_768.0) / 32_768.0)
-                                            .sum();
-                                        chunk.push(sum / channels as f32);
+                                        let sum: f32 =
+                                            frame.iter().map(|&s| f32::from(s) - 32_768.0).sum();
+                                        let _ = prod.push(sum * inv);
                                     }
-                                    push(&chunk);
                                 },
-                                |err| eprintln!("[audio-in] stream error: {err}"),
+                                |_err| {},
                                 None,
                             )
                         }
                         other => {
                             let _ =
                                 ready_tx.send(Err(anyhow!("unsupported input format {other:?}")));
-                            return;
+                            return Vec::new();
                         }
                     };
 
@@ -1033,23 +1029,35 @@ impl AudioInputRecorder {
                         Ok(s) => s,
                         Err(e) => {
                             let _ = ready_tx.send(Err(anyhow!("failed to open input stream: {e}")));
-                            return;
+                            return Vec::new();
                         }
                     };
                     if let Err(e) = stream.play() {
                         let _ = ready_tx.send(Err(anyhow!("failed to start input stream: {e}")));
-                        return;
+                        return Vec::new();
                     }
                     let _ = ready_tx.send(Ok(sr));
-                    let _ = stop_rx.recv();
+                    let mut recorded = Vec::with_capacity(sr as usize * 10);
+                    loop {
+                        while let Ok(sample) = cons.pop() {
+                            recorded.push(sample);
+                        }
+                        match stop_rx.recv_timeout(Duration::from_millis(5)) {
+                            Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                            Err(RecvTimeoutError::Timeout) => {}
+                        }
+                    }
                     drop(stream);
+                    while let Ok(sample) = cons.pop() {
+                        recorded.push(sample);
+                    }
+                    recorded
                 })
                 .map_err(|e| anyhow!("failed to spawn input thread: {e}"))?;
 
             match ready_rx.recv_timeout(Duration::from_secs(3)) {
                 Ok(Ok(sample_rate)) => Ok(Self {
                     stop_tx: Some(stop_tx),
-                    samples,
                     sample_rate,
                     handle: Some(handle),
                 }),
@@ -1072,13 +1080,10 @@ impl AudioInputRecorder {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
         let data = self
-            .samples
-            .lock()
-            .map(|mut g| std::mem::take(&mut *g))
+            .handle
+            .take()
+            .and_then(|handle| handle.join().ok())
             .unwrap_or_default();
         (data, self.sample_rate)
     }

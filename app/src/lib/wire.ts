@@ -5,6 +5,8 @@
 
 export type TrackKind = 'midi' | 'audio';
 
+export type WarpMode = 'off' | 'rePitch' | 'beats' | 'complex';
+
 /** The oscillator shapes the engine knows, as it serializes them. */
 export type OscillatorShape = 'sine' | 'square' | 'saw' | 'triangle' | 'pulse' | 'noise';
 
@@ -40,6 +42,11 @@ export interface BlockView {
 	notes: NoteView[];
 	offsetSeconds: number;
 	rate: number;
+	sourceBpm?: number;
+	warpMode?: WarpMode;
+	gainDb?: number;
+	transposeSemitones?: number;
+	reverse?: boolean;
 	fadeInBeats?: number;
 	fadeOutBeats?: number;
 }
@@ -134,6 +141,7 @@ export interface TrackView {
 	muted: boolean;
 	solo: boolean;
 	level: number;
+	peak?: number;
 	colorIndex: number;
 	notesRevision: number;
 	blocks: BlockView[];
@@ -229,6 +237,13 @@ export interface UiState {
 	exportProgress?: number | null;
 	masterVolume?: number;
 	masterLevel?: number;
+	masterLevelL?: number;
+	masterLevelR?: number;
+	masterPeakL?: number;
+	masterPeakR?: number;
+	masterRmsL?: number;
+	masterRmsR?: number;
+	masterCorrelation?: number;
 	masterEffects?: EffectView[];
 	missingSamples?: string[];
 }
@@ -420,6 +435,12 @@ export type EngineEvent =
 	| { relinkSample: { oldPath: string; newPath: string } }
 	| { searchMissingSamples: { folder: string } }
 	| { consolidateBlocks: { blocks: TrackBlock[] } }
+	| { setBlockWarpMode: { track: number; block: number; warpMode: WarpMode } }
+	| { setBlockGain: { track: number; block: number; gainDb: number } }
+	| { setBlockTranspose: { track: number; block: number; transposeSemitones: number } }
+	| { setBlockReverse: { track: number; block: number; reverse: boolean } }
+	| { setBpm: { bpm: number } }
+	| 'tapTempo'
 	| 'undo'
 	| 'redo'
 	| 'checkpoint';

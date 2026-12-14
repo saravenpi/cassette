@@ -23,13 +23,90 @@ pub const INITIAL_SAMPLE_SLOTS: usize = 8;
 pub const SAMPLE_RING_CAPACITY: usize = 256;
 /// Room on the return ring. Each growth at least doubles the table, so a `u32`
 /// slot space allows fewer growths than this and the ring can never fill.
-pub const SAMPLE_RETURN_CAPACITY: usize = 32;
+pub const SAMPLE_RETURN_CAPACITY: usize = 256;
 pub const NO_SLOT: Slot = Slot::MAX;
 
-/// The audio side's slot storage: one entry and one pitch ratio per slot.
+/// Detect transient onset frame indices in mono PCM `frames` at `sample_rate`.
+///
+fn compute_hop_energies(frames: &[f32], hop: usize, win: usize) -> Vec<f32> {
+    let num_hops = (frames.len() - win) / hop + 1;
+    let mut energies = Vec::with_capacity(num_hops);
+    for h in 0..num_hops {
+        let start = h * hop;
+        let end = (start + win).min(frames.len());
+        let mut sum = 0.0f32;
+        let mut prev = if start > 0 { frames[start - 1] } else { 0.0 };
+        for &s in &frames[start..end] {
+            let diff = s - prev;
+            sum += 0.5 * s * s + 0.5 * diff * diff;
+            prev = s;
+        }
+        energies.push((sum / (end - start) as f32).sqrt());
+    }
+    energies
+}
+
+fn refine_onset(frames: &[f32], center: usize, hop: usize, win: usize) -> usize {
+    let win_start = center.saturating_sub(hop);
+    let win_end = (center + win).min(frames.len());
+    let peak = frames[win_start..win_end]
+        .iter()
+        .fold(0.0f32, |acc, &v| acc.max(v.abs()));
+    let thresh = peak * 0.15;
+    frames[win_start..win_end]
+        .iter()
+        .position(|&v| v.abs() >= thresh)
+        .map_or(center, |offset| win_start + offset)
+}
+
+fn is_transient_peak(energies: &[f32], flux: &[f32], h: usize) -> bool {
+    let f = flux[h - 1];
+    if f <= 0.0 || (h > 1 && f < flux[h - 2]) || f < flux[h] {
+        return false;
+    }
+    let avg_start = h.saturating_sub(8);
+    let mean = energies[avg_start..h].iter().sum::<f32>() / (h - avg_start).max(1) as f32;
+    energies[h] >= (mean * 1.5).max(0.015) && f >= (mean * 0.5).max(0.01)
+}
+
+/// Runs on the control thread when decoding a sample so `WarpMode::Beats` can
+/// preserve sharp attacks without doing analysis on the audio thread.
+pub fn detect_transients(frames: &[f32], sample_rate: u32) -> Arc<[u32]> {
+    if frames.is_empty() {
+        return Arc::from([]);
+    }
+    let sr = sample_rate.max(1) as f32;
+    let hop = ((sr * 0.005).round() as usize).max(64);
+    let win = hop * 2;
+    let min_gap = ((sr * 0.045).round() as usize).max(hop * 2);
+    let mut transients = vec![0u32];
+    if frames.len() <= win {
+        return Arc::from(transients);
+    }
+    let energies = compute_hop_energies(frames, hop, win);
+    let flux: Vec<f32> = energies
+        .windows(2)
+        .map(|w| (w[1] - w[0]).max(0.0))
+        .collect();
+    let mut last_frame = 0usize;
+    for h in 1..energies.len().saturating_sub(1) {
+        if !is_transient_peak(&energies, &flux, h) {
+            continue;
+        }
+        let onset = refine_onset(frames, h * hop, hop, win);
+        if onset >= last_frame + min_gap && onset <= u32::MAX as usize {
+            transients.push(onset as u32);
+            last_frame = onset;
+        }
+    }
+    Arc::from(transients)
+}
+
+/// The audio side's slot storage: one entry, one transient list and one pitch ratio per slot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SampleTable {
     slots: Vec<Option<Arc<[f32]>>>,
+    transients: Vec<Option<Arc<[u32]>>>,
     ratios: Vec<f32>,
 }
 
@@ -39,6 +116,7 @@ impl SampleTable {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             slots: vec![None; capacity],
+            transients: vec![None; capacity],
             ratios: vec![1.0; capacity],
         }
     }
@@ -54,12 +132,26 @@ pub enum SampleMsg {
     Free {
         slot: Slot,
     },
+    /// Free a slot and return its buffers inside `table` on the return ring so
+    /// the audio thread never drops an `Arc` slice.
+    FreeInto {
+        slot: Slot,
+        table: Box<SampleTable>,
+    },
     /// Hand over a decoded sample. The sender must keep its own clone of
     /// `frames` for as long as the slot is in use, so the audio thread never
     /// drops the last reference.
     Load {
         slot: Slot,
         frames: Arc<[f32]>,
+        rate: f32,
+    },
+    /// Hand over a decoded sample together with its precomputed transient frame
+    /// indices.
+    LoadWithTransients {
+        slot: Slot,
+        frames: Arc<[f32]>,
+        transients: Arc<[u32]>,
         rate: f32,
     },
     /// Replace the slot table with a larger, empty one. The audio side moves
@@ -139,16 +231,22 @@ pub struct SamplePool {
     table: Box<SampleTable>,
     engine_rate: f32,
     returns: Option<Producer<Box<SampleTable>>>,
+    #[allow(clippy::vec_box)]
+    spares: Vec<Box<SampleTable>>,
 }
 
 impl SamplePool {
     /// A pool of [`INITIAL_SAMPLE_SLOTS`] slots for an engine running at
     /// `engine_rate`.
     pub fn new(engine_rate: f32) -> Self {
+        let spares = (0..16)
+            .map(|_| Box::new(SampleTable::with_capacity(1)))
+            .collect();
         Self {
             table: Box::new(SampleTable::with_capacity(INITIAL_SAMPLE_SLOTS)),
             engine_rate: engine_rate.max(1.0),
             returns: None,
+            spares,
         }
     }
 
@@ -167,25 +265,86 @@ impl SamplePool {
         self.apply(message);
     }
 
+    fn free_slot(&mut self, slot: Slot, carrier: Option<Box<SampleTable>>) {
+        let idx = slot as usize;
+        let (old_frames, old_transients) = if idx < self.table.slots.len() {
+            (
+                self.table.slots[idx].take(),
+                self.table.transients[idx].take(),
+            )
+        } else {
+            (None, None)
+        };
+        if old_frames.is_some() || old_transients.is_some() || carrier.is_some() {
+            self.retire_slot(old_frames, old_transients, carrier);
+        }
+    }
+
     fn apply(&mut self, message: SampleMsg) {
         match message {
-            SampleMsg::Load { slot, frames, rate } => {
-                let slot = slot as usize;
-                if slot < self.table.slots.len() {
-                    self.table.slots[slot] = Some(frames);
-                    self.table.ratios[slot] = if rate > 0.0 {
-                        rate / self.engine_rate
-                    } else {
-                        1.0
-                    };
-                }
-            }
-            SampleMsg::Free { slot } => {
-                if let Some(held) = self.table.slots.get_mut(slot as usize) {
-                    *held = None;
-                }
-            }
+            SampleMsg::Load { slot, frames, rate } => self.load_slot(slot, frames, None, rate),
+            SampleMsg::LoadWithTransients {
+                slot,
+                frames,
+                transients,
+                rate,
+            } => self.load_slot(slot, frames, Some(transients), rate),
+            SampleMsg::Free { slot } => self.free_slot(slot, None),
+            SampleMsg::FreeInto { slot, table } => self.free_slot(slot, Some(table)),
             SampleMsg::Grow { table } => self.grow(table),
+        }
+    }
+
+    fn load_slot(
+        &mut self,
+        slot: Slot,
+        frames: Arc<[f32]>,
+        transients: Option<Arc<[u32]>>,
+        rate: f32,
+    ) {
+        let idx = slot as usize;
+        if idx < self.table.slots.len() {
+            let old_frames = self.table.slots[idx].replace(frames);
+            let old_transients = std::mem::replace(&mut self.table.transients[idx], transients);
+            self.table.ratios[idx] = if rate > 0.0 {
+                rate / self.engine_rate
+            } else {
+                1.0
+            };
+            self.retire_slot(old_frames, old_transients, None);
+        } else {
+            self.retire_slot(Some(frames), transients, None);
+        }
+    }
+
+    fn retire_slot(
+        &mut self,
+        frames: Option<Arc<[f32]>>,
+        transients: Option<Arc<[u32]>>,
+        carrier: Option<Box<SampleTable>>,
+    ) {
+        if frames.is_none() && transients.is_none() {
+            if let Some(table) = carrier {
+                self.retire(table);
+            }
+            return;
+        }
+        if self.returns.is_none() {
+            return;
+        }
+        let table = carrier.or_else(|| self.spares.pop());
+        if let Some(mut table) = table {
+            if !table.slots.is_empty() {
+                table.slots[0] = frames;
+                table.transients[0] = transients;
+            } else {
+                std::mem::forget(frames);
+                std::mem::forget(transients);
+            }
+            self.retire(table);
+        } else {
+            std::mem::forget(frames);
+            std::mem::forget(transients);
         }
     }
 
@@ -196,6 +355,10 @@ impl SamplePool {
         }
         for index in 0..self.table.slots.len() {
             std::mem::swap(&mut table.slots[index], &mut self.table.slots[index]);
+            std::mem::swap(
+                &mut table.transients[index],
+                &mut self.table.transients[index],
+            );
             std::mem::swap(&mut table.ratios[index], &mut self.table.ratios[index]);
         }
         std::mem::swap(&mut self.table, &mut table);
@@ -219,6 +382,15 @@ impl SamplePool {
     pub fn frames(&self, slot: Slot) -> &[f32] {
         self.table
             .slots
+            .get(slot as usize)
+            .and_then(Option::as_deref)
+            .unwrap_or(&[])
+    }
+
+    /// Transient onset frame indices for `slot`, or an empty slice if none.
+    pub fn transients(&self, slot: Slot) -> &[u32] {
+        self.table
+            .transients
             .get(slot as usize)
             .and_then(Option::as_deref)
             .unwrap_or(&[])

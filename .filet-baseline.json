@@ -151,7 +151,7 @@
       "src/core/audio.rs": 4,
       "src/core/effects.rs": 2,
       "src/core/engine.rs": 2,
-      "src/core/render.rs": 3,
+      "src/core/render.rs": 2,
       "src/core/synth.rs": 6,
       "src/core/wav.rs": 2,
       "src/models/arp.rs": 1,
@@ -159,7 +159,7 @@
       "src/models/track.rs": 1
     },
     "ts.func.long": {
-      "app/src-tauri/src/lib.rs": 3,
+      "app/src-tauri/src/lib.rs": 2,
       "src/app/clipboard.rs": 5,
       "src/app/consolidate.rs": 2,
       "src/app/effects.rs": 7,
@@ -183,7 +183,7 @@
       "src/models/song.rs": 1,
       "src/models/track.rs": 3,
       "src/ui/view.rs": 2,
-      "tests/test_engine.rs": 5,
+      "tests/test_engine.rs": 2,
       "tests/test_rt_no_alloc.rs": 4
     },
     "ts.func.params": {
@@ -200,7 +200,6 @@
     },
     "ts.func.statements": {
       "src/app/clipboard.rs": 1,
-      "src/app/consolidate.rs": 1,
       "src/app/export.rs": 1,
       "src/app/tracks.rs": 1,
       "src/core/effects.rs": 1,

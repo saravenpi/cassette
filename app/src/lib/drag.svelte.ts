@@ -296,13 +296,14 @@ export class DragController {
 				targetTrack !== undefined &&
 				(drag.view.kind === targetTrack.kind || targetTrack.blocks.length === 0);
 			const wasInvalid = drag.invalidTarget;
+			const prevTargetTrack = drag.targetTrack;
 			if (!canDrop) {
 				drag.invalidTarget = true;
 			} else {
 				drag.invalidTarget = false;
 				drag.targetTrack = lane.track;
 			}
-			if (startBeats === drag.startBeats && (drag.invalidTarget ? wasInvalid : lane.track === drag.targetTrack)) return;
+			if (startBeats === drag.startBeats && (drag.invalidTarget ? wasInvalid : lane.track === prevTargetTrack)) return;
 			drag.startBeats = startBeats;
 		} else if (drag.kind === 'trim') {
 			const span = trimSpan(

@@ -99,6 +99,7 @@ pub struct App {
     pub(crate) progress_reporter: Option<Box<dyn Fn(Option<f32>) + Send>>,
     /// Track the engine's scope captures, as last accepted by the engine.
     scoped_track: Option<usize>,
+    tap_times: Vec<std::time::Instant>,
 }
 
 impl App {
@@ -172,6 +173,7 @@ impl App {
             export_progress: None,
             progress_reporter: None,
             scoped_track: None,
+            tap_times: Vec::new(),
         }
     }
 
@@ -342,6 +344,28 @@ impl App {
                 solo,
             } => self.set_track_mix(track, volume, pan, muted, solo),
             Event::BpmDelta(delta) => self.nudge_bpm(delta),
+            Event::SetBpm { bpm } => self.set_bpm(bpm),
+            Event::TapTempo => self.tap_tempo(),
+            Event::SetBlockWarpMode {
+                track,
+                block,
+                warp_mode,
+            } => self.set_block_warp_mode(track, block, warp_mode),
+            Event::SetBlockGain {
+                track,
+                block,
+                gain_db,
+            } => self.set_block_gain(track, block, gain_db),
+            Event::SetBlockTranspose {
+                track,
+                block,
+                transpose_semitones,
+            } => self.set_block_transpose(track, block, transpose_semitones),
+            Event::SetBlockReverse {
+                track,
+                block,
+                reverse,
+            } => self.set_block_reverse(track, block, reverse),
             Event::ToggleMute => self.toggle_mute(),
             Event::ToggleSolo => self.toggle_solo(),
             Event::SetPreset { track, preset } => self.set_preset(track, &preset),
@@ -653,6 +677,7 @@ impl App {
                 muted: track.muted,
                 solo: track.solo,
                 level: self.meters.level(index),
+                peak: self.meters.peak(index),
                 blocks: track
                     .blocks
                     .iter()
@@ -667,6 +692,11 @@ impl App {
                         notes: entry.notes.clone(),
                         offset_seconds: entry.offset_seconds,
                         rate: entry.rate,
+                        source_bpm: entry.source_bpm,
+                        warp_mode: entry.effective_warp_mode(),
+                        gain_db: entry.gain_db,
+                        transpose_semitones: entry.transpose_semitones,
+                        reverse: entry.reverse,
                         fade_in_beats: entry.fade_in_beats,
                         fade_out_beats: entry.fade_out_beats,
                     })
@@ -732,6 +762,13 @@ impl App {
             export_progress: self.export_progress,
             master_volume: self.song.master_volume,
             master_level: self.engine.master_level(),
+            master_level_l: self.engine.master_metrics().level_l,
+            master_level_r: self.engine.master_metrics().level_r,
+            master_peak_l: self.engine.master_metrics().peak_l,
+            master_peak_r: self.engine.master_metrics().peak_r,
+            master_rms_l: self.engine.master_metrics().rms_l,
+            master_rms_r: self.engine.master_metrics().rms_r,
+            master_correlation: self.engine.master_metrics().correlation,
             master_effects: self
                 .song
                 .master_effects
@@ -748,7 +785,7 @@ impl App {
                         .zip(effect.params)
                         .map(|(_, v)| v)
                         .collect(),
-                    sidechain: None,
+                    sidechain: effect.sidechain.map(usize::from),
                 })
                 .collect(),
             missing_samples: self.missing_samples(),

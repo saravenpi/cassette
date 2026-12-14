@@ -151,10 +151,19 @@ impl Song {
         if !self.bpm.is_finite() {
             return Err("project tempo is not a finite number".into());
         }
+        if !self.master_volume.is_finite() {
+            return Err("master volume is not a finite number".into());
+        }
         if self.tracks.is_empty() {
             return Err("project has no tracks".into());
         }
         let mut problems = Vec::new();
+        let clamped_master = self.master_volume.clamp(0.0, 1.0);
+        if clamped_master != self.master_volume {
+            problems.push("master volume clamped".into());
+            self.master_volume = clamped_master;
+        }
+        self.sanitize_master_effects(&mut problems);
         let bpm = Tempo::new(self.bpm).bpm;
         if bpm != self.bpm {
             problems.push(format!("tempo {} clamped to {bpm}", self.bpm));
@@ -184,6 +193,12 @@ impl Song {
                 max_id = max_id.max(effect.id);
             }
         }
+        for effect in &self.master_effects {
+            if effect.id == 0 || !seen_ids.insert(effect.id) {
+                fix_needed = true;
+            }
+            max_id = max_id.max(effect.id);
+        }
         self.next_effect_id = self.next_effect_id.max(max_id.saturating_add(1)).max(1);
         if fix_needed {
             let mut seen = std::collections::HashSet::new();
@@ -198,10 +213,34 @@ impl Song {
                     }
                 }
             }
+            for effect in &mut self.master_effects {
+                if effect.id == 0 || !seen.insert(effect.id) {
+                    let id = next_id.max(1);
+                    next_id = id.saturating_add(1);
+                    effect.id = id;
+                    seen.insert(effect.id);
+                }
+            }
             self.next_effect_id = next_id;
             problems.push("assigned unique effect ids".into());
         }
         let track_count = self.tracks.len();
+        for effect in &mut self.master_effects {
+            if !effect.kind.takes_sidechain() {
+                if effect.sidechain.is_some() {
+                    effect.sidechain = None;
+                    problems.push(format!(
+                        "master: sidechain removed from {}",
+                        effect.kind.name()
+                    ));
+                }
+            } else if let Some(source) = effect.sidechain
+                && source as usize >= track_count
+            {
+                effect.sidechain = None;
+                problems.push("master: invalid sidechain removed".into());
+            }
+        }
         for (i, track) in self.tracks.iter_mut().enumerate() {
             for effect in &mut track.effects {
                 if !effect.kind.takes_sidechain() {
@@ -230,6 +269,19 @@ impl Song {
         }
         self.version = PROJECT_VERSION;
         Ok(problems)
+    }
+
+    fn sanitize_master_effects(&mut self, problems: &mut Vec<String>) {
+        if self.master_effects.len() > crate::models::MAX_EFFECTS {
+            let dropped = self.master_effects.len() - crate::models::MAX_EFFECTS;
+            self.master_effects.truncate(crate::models::MAX_EFFECTS);
+            problems.push(format!("master: dropped {dropped} effect(s) past limit"));
+        }
+        for effect in &mut self.master_effects {
+            if effect.clamp_params() {
+                problems.push(format!("master: {} params clamped", effect.kind.name()));
+            }
+        }
     }
 
     /// Whether any track is soloed.

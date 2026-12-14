@@ -5,7 +5,10 @@
 	 * Selecting this strip opens the Master devices in DetailPane.
 	 */
 
+	import { onDestroy } from 'svelte';
+
 	import { meterClips, meterPercent } from '$lib/geometry';
+	import { KeyedQueue } from '$lib/queue';
 	import { session } from '$lib/session.svelte';
 	import { MASTER_TRACK } from '$lib/wire';
 
@@ -17,12 +20,42 @@
 	let { selected = false, onselect }: Props = $props();
 
 	let draggedVolume = $state<number | null>(null);
+	const volumeQueue = new KeyedQueue<number>();
+	let volumeFrame = 0;
 
 	const snapshot = $derived(session.snapshot);
 	const masterVolume = $derived(draggedVolume ?? snapshot?.masterVolume ?? 0.85);
 	const masterRaw = $derived(snapshot?.masterLevel ?? 0);
-	const masterLevel = $derived(Math.round(meterPercent(masterRaw)));
+	const rawL = $derived(snapshot?.masterLevelL ?? masterRaw);
+	const rawR = $derived(snapshot?.masterLevelR ?? masterRaw);
+	const peakL = $derived(snapshot?.masterPeakL ?? rawL);
+	const peakR = $derived(snapshot?.masterPeakR ?? rawR);
+	const rmsL = $derived(snapshot?.masterRmsL ?? 0);
+	const rmsR = $derived(snapshot?.masterRmsR ?? 0);
+	const correlation = $derived(snapshot?.masterCorrelation ?? 1);
+	const levelL = $derived(Math.round(meterPercent(rawL)));
+	const levelR = $derived(Math.round(meterPercent(rawR)));
+	const peakPctL = $derived(Math.round(meterPercent(peakL)));
+	const peakPctR = $derived(Math.round(meterPercent(peakR)));
+	const rmsPctL = $derived(Math.round(meterPercent(rmsL)));
+	const rmsPctR = $derived(Math.round(meterPercent(rmsR)));
 	const masterEffects = $derived(snapshot?.masterEffects ?? []);
+
+	let clipped = $state(false);
+	$effect(() => {
+		if (meterClips(peakL) || meterClips(peakR) || meterClips(masterRaw)) {
+			clipped = true;
+		}
+	});
+
+	const lufsLabel = $derived.by(() => {
+		const meanSq = 0.5 * (rmsL * rmsL + rmsR * rmsR);
+		if (meanSq < 1e-8) return '-inf';
+		const lufs = 10 * Math.log10(meanSq) - 0.691;
+		return lufs.toFixed(1);
+	});
+
+	const corrPct = $derived(Math.max(0, Math.min(100, ((correlation + 1) * 0.5) * 100)));
 
 	const volumeDb = $derived.by(() => {
 		if (masterVolume <= 0.001) return '-inf';
@@ -40,7 +73,32 @@
 		}
 	});
 
+	function flushMasterVolume(): void {
+		if (volumeFrame !== 0) {
+			cancelAnimationFrame(volumeFrame);
+			volumeFrame = 0;
+		}
+		for (const volume of volumeQueue.drain()) {
+			session.dispatch({ setMasterVolume: { volume } });
+		}
+	}
+
+	function queueMasterVolume(volume: number): void {
+		volumeQueue.set(0, volume);
+		if (volumeFrame === 0) {
+			volumeFrame = requestAnimationFrame(() => {
+				volumeFrame = 0;
+				for (const next of volumeQueue.drain()) {
+					session.dispatch({ setMasterVolume: { volume: next } });
+				}
+			});
+		}
+	}
+
+	onDestroy(flushMasterVolume);
+
 	function releaseFader(): void {
+		flushMasterVolume();
 		draggedVolume = null;
 	}
 
@@ -49,10 +107,11 @@
 		if (!(input instanceof HTMLInputElement)) return;
 		const val = Number(input.value);
 		draggedVolume = val;
-		session.dispatch({ setMasterVolume: { volume: val } });
+		queueMasterVolume(val);
 	}
 
 	function resetVolume(): void {
+		flushMasterVolume();
 		session.dispatch('checkpoint');
 		draggedVolume = 0.85;
 		session.dispatch({ setMasterVolume: { volume: 0.85 } });
@@ -117,19 +176,42 @@
 
 	<div class="fader-meter-area">
 		<div class="meter-col">
-			<div class="v-meter">
-				<div
-					class="v-meter-fill"
-					class:warm={masterRaw >= 0.5 && !meterClips(masterRaw)}
-					class:hot={meterClips(masterRaw)}
-					style="height: {masterLevel}%"
-				></div>
-				<div class="meter-scale">
-					<span>0</span>
-					<span>-6</span>
-					<span>-12</span>
-					<span>-24</span>
-					<span>-48</span>
+			<button
+				type="button"
+				class="clip-led"
+				class:active={clipped}
+				title={clipped ? 'Clipped! Click to reset' : 'No clipping'}
+				onclick={(e) => {
+					e.stopPropagation();
+					clipped = false;
+				}}
+			>
+				CLIP
+			</button>
+			<div class="stereo-meter">
+				<div class="v-meter">
+					<div
+						class="v-meter-fill"
+						class:warm={rawL >= 0.5 && !meterClips(rawL)}
+						class:hot={meterClips(rawL)}
+						style="height: {levelL}%"
+					></div>
+					<div class="v-rms-fill" style="height: {rmsPctL}%"></div>
+					{#if peakPctL > 1}
+						<div class="v-peak-tick" class:hot={meterClips(peakL)} style="bottom: {peakPctL}%"></div>
+					{/if}
+				</div>
+				<div class="v-meter">
+					<div
+						class="v-meter-fill"
+						class:warm={rawR >= 0.5 && !meterClips(rawR)}
+						class:hot={meterClips(rawR)}
+						style="height: {levelR}%"
+					></div>
+					<div class="v-rms-fill" style="height: {rmsPctR}%"></div>
+					{#if peakPctR > 1}
+						<div class="v-peak-tick" class:hot={meterClips(peakR)} style="bottom: {peakPctR}%"></div>
+					{/if}
 				</div>
 			</div>
 		</div>
@@ -153,9 +235,7 @@
 				onclick={(e) => e.stopPropagation()}
 				onpointerdown={(event) => {
 					event.stopPropagation();
-					if (event.detail === 2) {
-						resetVolume();
-					} else {
+					if (event.detail < 2) {
 						session.dispatch('checkpoint');
 					}
 				}}
@@ -171,11 +251,33 @@
 		type="button"
 		class="db-readout"
 		aria-label="Reset volume to default"
-		onclick={(e) => e.stopPropagation()}
-		ondblclick={resetVolume}
+		onclick={(e) => {
+			e.stopPropagation();
+			if (e.detail === 0) resetVolume();
+		}}
+		ondblclick={(e) => {
+			e.stopPropagation();
+			resetVolume();
+		}}
 	>
 		{volumeDb} dB
 	</button>
+
+	<div class="mastering-readout" title="Short-term loudness (approx. LUFS) and stereo phase correlation">
+		<div class="lufs-row">
+			<span class="m-label">LUFS</span>
+			<span class="m-val">{lufsLabel}</span>
+		</div>
+		<div class="corr-bar" aria-label="Stereo phase correlation">
+			<div class="corr-center"></div>
+			<div
+				class="corr-dot"
+				class:bad={correlation < 0}
+				class:warn={correlation >= 0 && correlation < 0.4}
+				style="left: {corrPct}%"
+			></div>
+		</div>
+	</div>
 
 	<footer class="footer">
 		<div class="tag">MAIN</div>
@@ -355,19 +457,6 @@
 		background: linear-gradient(to top, var(--green) 0%, var(--green) 60%, #eab308 75%, var(--alert) 100%);
 	}
 
-	.meter-scale {
-		position: absolute;
-		left: 10px;
-		top: 0;
-		bottom: 0;
-		display: flex;
-		flex-direction: column;
-		justify-content: space-between;
-		font-size: 7px;
-		color: var(--dim);
-		pointer-events: none;
-	}
-
 	.fader-col {
 		position: relative;
 		flex: 1;
@@ -386,6 +475,11 @@
 		border-radius: 0;
 		pointer-events: none;
 		box-sizing: border-box;
+	}
+
+	.fader-col:has(.v-fader:focus-visible) .v-fader-track {
+		outline: 2px solid var(--green);
+		outline-offset: 2px;
 	}
 
 	.v-fader-fill {
@@ -427,6 +521,124 @@
 		padding: 5px 0;
 		border-top: 1px solid var(--border);
 		cursor: pointer;
+	}
+
+	.meter-col {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 3px;
+		height: 100%;
+	}
+
+	.clip-led {
+		width: 24px;
+		height: 11px;
+		padding: 0;
+		border: 1px solid var(--border-subtle);
+		background: var(--surface-recessed);
+		color: var(--ink-faint);
+		font-size: 7px;
+		font-family: var(--font-mono);
+		line-height: 1;
+		cursor: pointer;
+	}
+
+	.clip-led.active {
+		background: var(--danger);
+		border-color: var(--danger);
+		color: #0b0b0b;
+		font-weight: 700;
+	}
+
+	.stereo-meter {
+		display: flex;
+		gap: 2px;
+		flex: 1;
+		width: 24px;
+		min-height: 0;
+	}
+
+	.v-rms-fill {
+		position: absolute;
+		bottom: 0;
+		left: 2px;
+		right: 2px;
+		background: rgba(255, 255, 255, 0.35);
+		pointer-events: none;
+	}
+
+	.v-peak-tick {
+		position: absolute;
+		left: 0;
+		right: 0;
+		height: 2px;
+		background: var(--green);
+		pointer-events: none;
+	}
+
+	.v-peak-tick.hot {
+		background: var(--danger);
+	}
+
+	.mastering-readout {
+		display: flex;
+		flex-direction: column;
+		gap: 3px;
+		padding: 4px 8px;
+		border-top: 1px solid var(--border-subtle);
+		background: #0a0a0a;
+	}
+
+	.lufs-row {
+		display: flex;
+		justify-content: space-between;
+		align-items: baseline;
+		font-family: var(--font-mono);
+		font-size: 9px;
+	}
+
+	.m-label {
+		color: var(--ink-faint);
+		font-size: 8px;
+	}
+
+	.m-val {
+		color: var(--ink);
+		font-variant-numeric: tabular-nums;
+	}
+
+	.corr-bar {
+		position: relative;
+		height: 4px;
+		background: var(--surface-recessed);
+		border: 1px solid var(--border-subtle);
+	}
+
+	.corr-center {
+		position: absolute;
+		left: 50%;
+		top: 0;
+		bottom: 0;
+		width: 1px;
+		background: var(--border);
+	}
+
+	.corr-dot {
+		position: absolute;
+		top: -1px;
+		width: 4px;
+		height: 4px;
+		transform: translateX(-50%);
+		background: var(--green);
+	}
+
+	.corr-dot.warn {
+		background: var(--amber);
+	}
+
+	.corr-dot.bad {
+		background: var(--danger);
 	}
 
 	.footer {

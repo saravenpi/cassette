@@ -39,6 +39,8 @@
 	--on-green: #000000;
 	--olive: #a8b365;
 	--olive-soft: color-mix(in srgb, var(--olive) 14%, transparent);
+	--amber: #f59e0b;
+	--amber-soft: color-mix(in srgb, var(--amber) 14%, transparent);
 	--blue: #38bdf8;
 	--blue-soft: color-mix(in srgb, var(--blue) 12%, transparent);
 	--alert: #c55454;

@@ -9,8 +9,10 @@
 	 * instrument output held still on a rising zero crossing.
 	 */
 
+	import { onDestroy } from 'svelte';
 	import { scope } from '$lib/api';
 	import { envelopePoints, rangePercent } from '$lib/geometry';
+	import { KeyedQueue } from '$lib/queue';
 	import { session } from '$lib/session.svelte';
 	import type { Voice } from '$lib/session.svelte';
 	import type { FilterMode, LfoTarget, OscillatorShape, ParamSpecView, TrackView } from '$lib/wire';
@@ -256,6 +258,29 @@
 	let toneSettle: ReturnType<typeof setTimeout> | null = null;
 	let synthSettle: ReturnType<typeof setTimeout> | null = null;
 	let scopeFrames = $state.raw<number[] | null>(null);
+	const synthQueue = new KeyedQueue<{ track: number; state: SynthState }>();
+	let synthFrame: number | null = null;
+
+	function flushSynthQueue(): void {
+		synthFrame = null;
+		for (const item of synthQueue.drain()) {
+			session.dispatch({ setInstrumentSynth: { track: item.track, ...item.state } });
+		}
+	}
+
+	function queueSynth(trackIndex: number, next: SynthState): void {
+		synthQueue.set(trackIndex, { track: trackIndex, state: next });
+		if (synthFrame === null) {
+			synthFrame = requestAnimationFrame(flushSynthQueue);
+		}
+	}
+
+	onDestroy(() => {
+		if (synthFrame !== null) {
+			cancelAnimationFrame(synthFrame);
+			flushSynthQueue();
+		}
+	});
 
 	function synthFromTrack(t: TrackView): SynthState {
 		return {
@@ -442,7 +467,7 @@
 			synth = null;
 			synthSettle = null;
 		}, TONE_SETTLE_MS);
-		session.dispatch({ setInstrumentSynth: { track: index, ...next } });
+		queueSynth(index, next);
 	}
 </script>
 
@@ -508,11 +533,11 @@
 					onkeyup={() => (editing = false)}
 					onpointerdown={(event) => {
 						if (event.detail === 2) {
-							resetSlider(slider.id);
-						} else {
-							session.dispatch('checkpoint');
-							editing = true;
+							event.preventDefault();
+							return;
 						}
+						session.dispatch('checkpoint');
+						editing = true;
 					}}
 					onpointerup={() => (editing = false)}
 					onpointercancel={() => (editing = false)}

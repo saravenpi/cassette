@@ -683,3 +683,26 @@ Loop points, frame-accurate note starts, and a review pass over v0.9.0.
 ### Changed
 
 - Cleaned up the repository root: removed `mise.toml`, `PLAN.md`, `ROADMAP.md`, `cassette-mix.wav`, `docs/`, and root `scripts/` (moved release manifest script to `.github/scripts/`).
+
+## [0.27.0] - 2026-12-15
+
+### Added
+
+- Ableton-style audio clip warping (`Off`, `RePitch`, `Beats`, `Complex`): 4-point cubic Hermite varispeed for `RePitch`, control-thread transient detection and slice playback for `Beats`, and pre-allocated per-track `signalsmith-stretch` for `Complex` with zero audio-thread allocations.
+- Per-clip audio inspector controls: Warp Mode selector, Clip Gain (`-24` to `+24 dB`), Transpose (`-24` to `+24` semitones), Reverse toggle, and dual-layer Peak + RMS waveform with `OVER 0 dBFS` clip highlights.
+- Mastering metering and effect visualizations: stereo L/R Peak, held peak, RMS, clip-latch indicators, Short-Term LUFS readout, and Stereo Phase Correlation meter (`-1..+1`) on the Master bus; per-track held peak ticks and clip LEDs; live peak-hold FFT trace and hover frequency/dB crosshair on EQ Eight; dedicated visualizers for Limiter (ceiling + scrolling gain-reduction trace), Filter (interactive LP/HP/BP response curve), and Saturator (live waveshaper transfer curve).
+- Transport and Piano Roll workflow upgrades: BPM drag-to-scrub, double-click numeric entry, Tap Tempo button, Export Stems menu action, clickable Clip/Devices detail pane tabs, Piano Roll live playhead, interactive velocity lane, zoom-adaptive mouse snap, zoom persistence across clip switches, and `Shift+Up/Down` octave transpose.
+- Mixer track context menu and Shift/Cmd multi-track selection, plus keyboard focus rings and `.db-readout` keyboard reset.
+
+### Fixed
+
+- Purely vertical block drags onto another track now mark the drag dirty and commit on release without requiring horizontal movement first.
+- Live BPM changes now rescale active sample fade envelopes, note gates, count-in frames, and unwarped clip beat lengths, and `RenderCore::begin_span` no longer fires events early on non-integer beat spans.
+- Fixed real-time safety hazards: retired freed sample buffers off the audio thread, replaced `Mutex`/`Vec` in `AudioInputRecorder` with lock-free `rtrb`, fixed `PcmSink` buffer leaks, and handled cpal callbacks over 4096 frames.
+- Fixed Undo/Redo reloading deleted audio samples, `EffectControl::last_chains` desyncs on track shrink/project load, gesture target scoping, master sidechain remapping on track delete/reorder, audio clip attenuation by unused synth `instrument.gain`, and `export_stems` bypassing master bus FX with at least a 2-second tail.
+- Fixed Piano Roll Spacebar double-toggle, modal keyboard shortcut leaks and focus traps, invisible Compressor gain-reduction meters (missing `--amber` token), saved audio output device sync on startup, `.cassette` project visibility in FileBrowser, persistent recording storage (`$CASSETTE_SAMPLES_DIR/Recordings` or `~/Music/Cassette Recordings`) via `spawn_blocking`, breadcrumb clicks above `samples_root`, and duplicate double-click undo checkpoints.
+
+### Changed
+
+- Consolidated audio blocks now preserve warp state (`source_bpm` and `WarpMode::Beats`).
+- Removed the unwired `inputMonitoring` toggle from Settings and updated macOS shortcut labels to `Cmd`.

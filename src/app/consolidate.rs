@@ -13,11 +13,13 @@ use anyhow::{Result, anyhow, bail};
 
 use super::App;
 use super::export::{EXPORT_SAMPLE_RATE, file_safe, write_atomic};
+use super::samples::WARP_MIN_SECONDS;
 use crate::core::render::{RenderCore, RtCommand};
 use crate::core::wav;
 use crate::events::TrackBlock;
 use crate::models::{
     Block, Instrument, MAX_LENGTH_BEATS, MAX_NOTES_PER_BLOCK, Note, Song, Track, TrackKind,
+    WarpMode,
 };
 use crate::ui::view::Cursor;
 
@@ -110,6 +112,10 @@ impl App {
         }
         let name = consolidated_name(&lane.blocks[indices[0]].name);
         let track_name = lane.name.clone();
+        let (any_warped, span_seconds) = (
+            indices.iter().any(|&index| lane.blocks[index].is_warped()),
+            total_frames as f64 / f64::from(EXPORT_SAMPLE_RATE),
+        );
         let mirror = self.mirror(track);
         let blocks: Vec<_> = indices.iter().map(|&index| mirror[index]).collect();
 
@@ -134,13 +140,12 @@ impl App {
         let source = path.to_string_lossy().into_owned();
         self.load_sample_source(&source)
             .ok_or_else(|| anyhow!("cannot load {source}"))?;
-        Ok(Block::new(
-            name,
-            TrackKind::Audio,
-            start,
-            end - start,
-            source,
-        ))
+        let mut block = Block::new(name, TrackKind::Audio, start, end - start, source);
+        if any_warped || span_seconds >= WARP_MIN_SECONDS {
+            block.source_bpm = self.song.bpm();
+            block.warp_mode = WarpMode::Beats;
+        }
+        Ok(block)
     }
 
     /// A one-track song at this song's tempo with a unity, centred strip, no
@@ -416,14 +421,22 @@ mod tests {
         let before = app.song.clone();
         consolidate(&mut app, &[(2, 0), (2, 1)]);
 
-        let lane = &app.song.tracks[2].blocks;
-        assert_eq!(lane.len(), 1, "{}", app.status);
-        let block = &lane[0];
-        assert_eq!((block.start_beats, block.length_beats), (0.0, 4.0));
-        assert_eq!(block.source_bpm, 0.0);
+        let block = &app.song.tracks[2].blocks[0];
+        assert_eq!(app.song.tracks[2].blocks.len(), 1, "{}", app.status);
+        assert_eq!(
+            (
+                block.start_beats,
+                block.length_beats,
+                block.source_bpm,
+                block.warp_mode
+            ),
+            (0.0, 4.0, app.song.bpm(), WarpMode::Beats)
+        );
         let expected = dir.0.join(CONSOLIDATED_DIR).join("Audio_1-1.wav");
-        assert_eq!(Path::new(&block.source), expected);
-        assert_eq!(app.song.tracks[2].effects, effects_before);
+        assert_eq!(
+            (Path::new(&block.source), &app.song.tracks[2].effects),
+            (expected.as_path(), &effects_before)
+        );
 
         let sample = wav::decode(&expected, usize::MAX).expect("decode consolidated");
         let frames_per_beat = EXPORT_SAMPLE_RATE as f32 * 60.0 / app.song.bpm();

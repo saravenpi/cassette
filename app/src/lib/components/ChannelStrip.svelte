@@ -6,8 +6,11 @@
 	 */
 
 	import { meterClips, meterPercent } from '$lib/geometry';
+	import { trackMenu } from '$lib/menu';
+	import { menu } from '$lib/menu.svelte';
 	import { trackColor } from '$lib/palette';
 	import { session } from '$lib/session.svelte';
+	import { trackSelection } from '$lib/trackSelection.svelte';
 	import type { TrackView } from '$lib/wire';
 
 	interface Props {
@@ -32,7 +35,13 @@
 	const volume = $derived(draggedVolume ?? track.volume);
 	const pan = $derived(draggedPan ?? track.pan);
 	const level = $derived(Math.round(meterPercent(track.level)));
-	const clipping = $derived(meterClips(track.level));
+	const peakRaw = $derived(track.peak ?? track.level);
+	const peakPct = $derived(Math.round(meterPercent(peakRaw)));
+	const clipping = $derived(meterClips(track.level) || meterClips(peakRaw));
+	let clipped = $state(false);
+	$effect(() => {
+		if (clipping) clipped = true;
+	});
 	const isArmed = $derived(session.armedAudioTrack === index);
 	const isRecordingAudio = $derived(session.audioTake?.track === index);
 
@@ -127,6 +136,62 @@
 		}
 	}
 
+	function toggleMute(): void {
+		session.dispatch('checkpoint');
+		const nextMuted = !track.muted;
+		if (selected && trackSelection.selectedTracks.size > 1) {
+			for (const t of trackSelection.selectedTracks) {
+				const item = session.snapshot?.tracks[t];
+				if (item) {
+					session.queueMix(t, item.volume, item.pan, nextMuted, item.solo);
+				}
+			}
+		} else {
+			mix(volume, pan, nextMuted, track.solo);
+		}
+	}
+
+	function toggleSolo(): void {
+		session.dispatch('checkpoint');
+		const nextSolo = !track.solo;
+		if (selected && trackSelection.selectedTracks.size > 1) {
+			for (const t of trackSelection.selectedTracks) {
+				const item = session.snapshot?.tracks[t];
+				if (item) {
+					session.queueMix(t, item.volume, item.pan, item.muted, nextSolo);
+				}
+			}
+		} else {
+			mix(volume, pan, track.muted, nextSolo);
+		}
+	}
+
+	function onContextMenu(event: MouseEvent): void {
+		event.preventDefault();
+		const totalTracks = session.snapshot?.tracks.length ?? 1;
+		const inSelection = selected;
+		const applySelectionColor = (colorIndex: number): void => {
+			for (const t of trackSelection.selectedTracks) {
+				void session.request({ setTrackColor: { track: t, colorIndex } });
+			}
+		};
+		const entries = trackMenu(
+			session,
+			index,
+			track,
+			totalTracks,
+			(muted, solo) => {
+				if (muted !== track.muted) toggleMute();
+				else if (solo !== track.solo) toggleSolo();
+				else mix(volume, pan, muted, solo);
+			},
+			startRename
+		).map((entry) =>
+			entry.kind === 'colors' && inSelection ? { ...entry, pick: applySelectionColor } : entry
+		);
+		menu.open(event.clientX, event.clientY, entries);
+	}
+
 	function toggleEffect(effIdx: number, currentEnabled: boolean): void {
 		session.dispatch({
 			setEffectEnabled: {
@@ -148,6 +213,7 @@
 	role="group"
 	aria-label="{track.name} mixer channel"
 	onclick={(e) => onselect ? onselect(e) : session.selectTrack(index)}
+	oncontextmenu={onContextMenu}
 >
 	<div class="color-tag" style="background: {color}"></div>
 
@@ -212,9 +278,7 @@
 			onclick={(e) => e.stopPropagation()}
 			onpointerdown={(event) => {
 				event.stopPropagation();
-				if (event.detail === 2) {
-					resetFader('pan');
-				} else {
+				if (event.detail < 2) {
 					session.dispatch('checkpoint');
 				}
 			}}
@@ -227,6 +291,16 @@
 
 	<div class="fader-meter-area">
 		<div class="meter-col">
+			<button
+				type="button"
+				class="clip-led"
+				class:active={clipped}
+				title={clipped ? 'Clipped! Click to reset' : 'No clipping'}
+				onclick={(e) => {
+					e.stopPropagation();
+					clipped = false;
+				}}
+			></button>
 			<div class="v-meter">
 				<div
 					class="v-meter-fill"
@@ -234,6 +308,9 @@
 					class:hot={clipping}
 					style="height: {level}%"
 				></div>
+				{#if peakPct > 1}
+					<div class="v-peak-tick" class:hot={meterClips(peakRaw)} style="bottom: {peakPct}%"></div>
+				{/if}
 				<div class="meter-scale">
 					<span>0</span>
 					<span>-6</span>
@@ -263,9 +340,7 @@
 				onclick={(e) => e.stopPropagation()}
 				onpointerdown={(event) => {
 					event.stopPropagation();
-					if (event.detail === 2) {
-						resetFader('volume');
-					} else {
+					if (event.detail < 2) {
 						session.dispatch('checkpoint');
 					}
 				}}
@@ -281,8 +356,14 @@
 		type="button"
 		class="db-readout"
 		aria-label="Reset volume to default"
-		onclick={(e) => e.stopPropagation()}
-		ondblclick={() => resetFader('volume')}
+		onclick={(e) => {
+			e.stopPropagation();
+			if (e.detail === 0) resetFader('volume');
+		}}
+		ondblclick={(e) => {
+			e.stopPropagation();
+			resetFader('volume');
+		}}
 	>
 		{volumeDb} dB
 	</button>
@@ -563,6 +644,34 @@
 		position: relative;
 	}
 
+	.clip-led {
+		width: 100%;
+		height: 5px;
+		padding: 0;
+		margin-bottom: 2px;
+		border: 1px solid var(--border-subtle);
+		background: var(--surface-recessed);
+		cursor: pointer;
+	}
+
+	.clip-led.active {
+		background: var(--danger);
+		border-color: var(--danger);
+	}
+
+	.v-peak-tick {
+		position: absolute;
+		left: 0;
+		right: 0;
+		height: 2px;
+		background: var(--green);
+		pointer-events: none;
+	}
+
+	.v-peak-tick.hot {
+		background: var(--danger);
+	}
+
 	.v-meter {
 		width: 6px;
 		height: 100%;
@@ -621,6 +730,11 @@
 		border-radius: 0;
 		pointer-events: none;
 		box-sizing: border-box;
+	}
+
+	.fader-col:has(.v-fader:focus-visible) .v-fader-track {
+		outline: 2px solid var(--green);
+		outline-offset: 2px;
 	}
 
 	.v-fader-fill {

@@ -8,7 +8,7 @@
 use super::App;
 use crate::core::render::{MirroredBlock, MirroredNote};
 use crate::core::sample::NO_SLOT;
-use crate::models::{Block, Note, TrackKind, arpeggiate};
+use crate::models::{Block, Note, TrackKind, WarpMode, arpeggiate};
 use crate::ui::view::Cursor;
 
 impl App {
@@ -209,6 +209,91 @@ impl App {
         self.status = format!("block {} deleted", removed.name);
     }
 
+    /// Set how an audio block warps when song tempo changes.
+    pub(crate) fn set_block_warp_mode(&mut self, track: usize, block: usize, warp_mode: WarpMode) {
+        let song_bpm = self.song.bpm();
+        let Some(entry) = self
+            .song
+            .tracks
+            .get_mut(track)
+            .and_then(|t| t.blocks.get_mut(block))
+        else {
+            return;
+        };
+        if entry.kind != TrackKind::Audio {
+            return;
+        }
+        entry.warp_mode = warp_mode;
+        if warp_mode != WarpMode::Off && entry.source_bpm < 20.0 {
+            entry.source_bpm = song_bpm;
+        }
+        self.push_mirror(track);
+        self.status = format!("warp mode set to {warp_mode:?}");
+    }
+
+    /// Set per-clip gain in decibels (`-24.0..=24.0`).
+    pub(crate) fn set_block_gain(&mut self, track: usize, block: usize, gain_db: f32) {
+        if !gain_db.is_finite() {
+            return;
+        }
+        let Some(entry) = self
+            .song
+            .tracks
+            .get_mut(track)
+            .and_then(|t| t.blocks.get_mut(block))
+        else {
+            return;
+        };
+        if entry.kind != TrackKind::Audio {
+            return;
+        }
+        entry.gain_db = gain_db.clamp(Block::MIN_GAIN_DB, Block::MAX_GAIN_DB);
+        self.push_mirror(track);
+    }
+
+    /// Set per-clip pitch transpose in semitones (`-24.0..=24.0`).
+    pub(crate) fn set_block_transpose(
+        &mut self,
+        track: usize,
+        block: usize,
+        transpose_semitones: f32,
+    ) {
+        if !transpose_semitones.is_finite() {
+            return;
+        }
+        let Some(entry) = self
+            .song
+            .tracks
+            .get_mut(track)
+            .and_then(|t| t.blocks.get_mut(block))
+        else {
+            return;
+        };
+        if entry.kind != TrackKind::Audio {
+            return;
+        }
+        entry.transpose_semitones =
+            transpose_semitones.clamp(Block::MIN_TRANSPOSE, Block::MAX_TRANSPOSE);
+        self.push_mirror(track);
+    }
+
+    /// Set whether an audio block plays backwards.
+    pub(crate) fn set_block_reverse(&mut self, track: usize, block: usize, reverse: bool) {
+        let Some(entry) = self
+            .song
+            .tracks
+            .get_mut(track)
+            .and_then(|t| t.blocks.get_mut(block))
+        else {
+            return;
+        };
+        if entry.kind != TrackKind::Audio {
+            return;
+        }
+        entry.reverse = reverse;
+        self.push_mirror(track);
+    }
+
     /// Remove the block under the cursor.
     pub(crate) fn delete_block(&mut self) {
         let track_index = self.cursor.track;
@@ -245,6 +330,9 @@ impl App {
                         offset_seconds: 0.0,
                         rate: 1.0,
                         source_bpm: 0.0,
+                        warp_mode: WarpMode::Off,
+                        transpose_semitones: 0.0,
+                        reverse: false,
                         fade_in_beats: 0.0,
                         fade_out_beats: 0.0,
                     };
@@ -253,10 +341,13 @@ impl App {
                     start_beats: block.start_beats,
                     end_beats: block.end_beats(),
                     slot: self.samples.get(&block.source).copied().unwrap_or(NO_SLOT),
-                    gain: 1.0,
+                    gain: block.linear_gain(),
                     offset_seconds: block.offset_seconds,
                     rate: block.rate,
                     source_bpm: block.source_bpm,
+                    warp_mode: block.effective_warp_mode(),
+                    transpose_semitones: block.transpose_semitones,
+                    reverse: block.reverse,
                     fade_in_beats: block.fade_in_beats,
                     fade_out_beats: block.fade_out_beats,
                 }

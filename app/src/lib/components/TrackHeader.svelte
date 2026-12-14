@@ -321,9 +321,7 @@
 			style="--filled: {rangePercent(volume, 0, 1)}"
 			aria-label="Volume of {track.name}"
 			onpointerdown={(event) => {
-				if (event.detail === 2) {
-					resetFader('volume');
-				} else {
+				if (event.detail < 2) {
 					session.dispatch('checkpoint');
 				}
 			}}
@@ -343,9 +341,7 @@
 			style="--filled: {rangePercent(pan, -1, 1)}"
 			aria-label="Pan of {track.name}"
 			onpointerdown={(event) => {
-				if (event.detail === 2) {
-					resetFader('pan');
-				} else {
+				if (event.detail < 2) {
 					session.dispatch('checkpoint');
 				}
 			}}

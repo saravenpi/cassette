@@ -68,6 +68,18 @@ const UNIT_RATE_EPSILON = 0.001;
 /** Gap a menu keeps from the edge of the window, in pixels. */
 const VIEWPORT_MARGIN = 4;
 
+function isMacPlatform(): boolean {
+	if (typeof navigator === 'undefined') return false;
+	const userAgent = navigator.userAgent ?? '';
+	if (userAgent.startsWith('Bun/')) return false;
+	const platform = navigator.platform ?? '';
+	return /Mac|iPhone|iPad|iPod/i.test(platform) || /Macintosh|Mac OS/i.test(userAgent);
+}
+
+function mod(keys: string): string {
+	return isMacPlatform() ? `⌘${keys.replace(/^Shift\+/, '⇧')}` : `Ctrl+${keys}`;
+}
+
 function item(label: string, run: () => void, extra: Partial<MenuItem> = {}): MenuItem {
 	return { kind: 'item', label, run, ...extra };
 }
@@ -161,13 +173,13 @@ export function blockMenu(
 			}
 		),
 		item('Duplicate', () => void host.request({ duplicateBlock: at }), {
-			shortcut: 'Ctrl+D'
+			shortcut: mod('D')
 		}),
 		item('Rename', () => chain(host, { selectBlock: at }, 'renameBlock'), {
 			shortcut: 'R'
 		}),
 		item('Consolidate', () => void host.request({ consolidateBlocks: { blocks: group } }), {
-			shortcut: 'Ctrl+J'
+			shortcut: mod('J')
 		})
 	];
 	if (block.kind === 'midi') {
@@ -322,28 +334,28 @@ export function selectionMenu(
 	const overlapped = blocksInRange(tracks, range);
 	return [
 		item('Cut', () => void host.request({ cutRange: { range } }), {
-			shortcut: 'Ctrl+X'
+			shortcut: mod('X')
 		}),
 		item('Copy', () => void host.request({ copyRange: { range } }), {
-			shortcut: 'Ctrl+C'
+			shortcut: mod('C')
 		}),
 		item(
 			'Paste',
 			() => void host.request({ pasteRange: { track: selectedTrack, startBeats: markerBeat } }),
 			{
-				shortcut: 'Ctrl+V',
+				shortcut: mod('V'),
 				disabled: clipboard === null
 			}
 		),
 		item('Duplicate', () => void host.request({ duplicateRange: { range } }), {
-			shortcut: 'Ctrl+D'
+			shortcut: mod('D')
 		}),
 		item('Delete', () => void host.request({ deleteRange: { range } }), {
 			shortcut: 'Del',
 			danger: true
 		}),
 		item('Consolidate', () => void host.request({ consolidateBlocks: { blocks: overlapped } }), {
-			shortcut: 'Ctrl+J',
+			shortcut: mod('J'),
 			disabled: overlapped.length === 0
 		}),
 		separator,
@@ -355,7 +367,7 @@ export function selectionMenu(
 				});
 				if (!looping) void host.request('toggleLoop');
 			},
-			{ shortcut: 'Ctrl+L' }
+			{ shortcut: mod('L') }
 		),
 		item('Clear selection', onClear, { shortcut: 'Esc' })
 	];
@@ -366,11 +378,11 @@ export function emptyTimelineMenu(host: MenuHost, trackCount: number): MenuEntry
 	const disabled = trackCount >= MAX_TRACKS;
 	return [
 		item('Add audio track', () => void host.request({ addTrack: { kind: 'audio' } }), {
-			shortcut: 'Ctrl+T',
+			shortcut: mod('T'),
 			disabled
 		}),
 		item('Add MIDI track', () => void host.request({ addTrack: { kind: 'midi' } }), {
-			shortcut: 'Ctrl+Shift+T',
+			shortcut: mod('Shift+T'),
 			disabled
 		})
 	];
@@ -436,17 +448,17 @@ export function deviceMenu(
 		item(folded ? 'Unfold' : 'Fold', fold),
 		separator,
 		item('Copy effect', () => (onCopy ? onCopy() : void 0), {
-			shortcut: 'Ctrl+C'
+			shortcut: mod('C')
 		}),
 		item('Paste effect', () => (onPaste ? onPaste() : void 0), {
-			shortcut: 'Ctrl+V',
+			shortcut: mod('V'),
 			disabled: !canPaste
 		}),
 		item(
 			'Duplicate effect',
 			() => (onDuplicate ? onDuplicate() : void host.request({ duplicateEffect: { track, index } })),
 			{
-				shortcut: 'Ctrl+D',
+				shortcut: mod('D'),
 				disabled: count >= 8
 			}
 		),

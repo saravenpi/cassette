@@ -11,7 +11,7 @@ use crate::core::meter::LevelMeter;
 use crate::core::sample::{NO_SLOT, SampleMsg, SamplePool, SampleTable, Slot};
 use crate::core::{MAX_TRACKS, MAX_VOICES};
 use crate::models::instrument::{FilterMode, LfoTarget};
-use crate::models::{EffectChain, Instrument, Waveform};
+use crate::models::{EffectChain, Instrument, WarpMode, Waveform};
 use crate::utils::frequency::note_to_freq;
 
 const TWO_PI: f32 = std::f32::consts::TAU;
@@ -179,8 +179,8 @@ impl Voice {
         if unison <= 1 || detune <= 0.0 {
             self.phases[0] = 0.0;
         } else {
-            for i in 0..unison {
-                self.phases[i] = (i as f32) / (unison as f32);
+            for (i, phase) in self.phases.iter_mut().enumerate().take(unison) {
+                *phase = (i as f32) / (unison as f32);
             }
         }
         self.apply_unison_incs(instrument);
@@ -253,7 +253,7 @@ impl Voice {
                 self.env = instrument.sustain;
             }
             Stage::Release => {
-                self.env -= rates.release;
+                self.env = (self.env - rates.release).max(0.0);
             }
             Stage::Idle => {}
         }
@@ -519,6 +519,9 @@ pub struct SampleCue {
     /// Tempo the material was laid out at; above zero the voice time-stretches
     /// to follow the song's tempo without changing pitch.
     pub source_bpm: f32,
+    pub warp_mode: WarpMode,
+    pub transpose_semitones: f32,
+    pub reverse: bool,
     pub block_frames: f64,
     pub fade_in_frames: f64,
     pub fade_out_frames: f64,
@@ -531,80 +534,170 @@ impl SampleCue {
         elapsed_frames: 0.0,
         rate: 1.0,
         source_bpm: 0.0,
+        warp_mode: WarpMode::Off,
+        transpose_semitones: 0.0,
+        reverse: false,
         block_frames: 0.0,
         fade_in_frames: 0.0,
         fade_out_frames: 0.0,
     };
 }
 
-/// Frames in one grain of the time-stretcher.
-const GRAIN_FRAMES: u32 = 2048;
-/// Frames between two grain starts: half a grain, so the Hann windows sum to one.
-const GRAIN_HOP: u32 = GRAIN_FRAMES / 2;
-/// Source frames the stretcher looks either side of a grain's nominal start
-/// for the best waveform match.
-const GRAIN_SEARCH: i64 = 384;
-/// Source frames between two candidate starts in that search.
-const GRAIN_SEARCH_STRIDE: usize = 4;
-/// Frames between the points compared in that search.
-const GRAIN_COMPARE_STRIDE: usize = 16;
 /// Tempo ratios closer to one than this play unstretched.
 const WARP_DEAD_ZONE: f64 = 0.002;
+/// Output chunk size for the `signalsmith-stretch` complex stretcher.
+const COMPLEX_OUT_CHUNK: usize = 256;
+/// Pre-allocated input scratch capacity for the complex stretcher.
+const COMPLEX_IN_CAP: usize = 2048;
 
-/// One windowed read of the source in the time-stretcher.
-#[derive(Clone, Copy, Debug)]
-struct Grain {
-    pos: f64,
-    age: u32,
-}
-
-impl Grain {
-    const DONE: Grain = Grain {
-        pos: 0.0,
-        age: GRAIN_FRAMES,
-    };
-}
-
-/// The interpolated source frame at `pos`, or silence outside the material.
+/// Four-point cubic Hermite (Catmull-Rom) interpolated frame at `pos`, or
+/// silence outside the material.
 fn read_at(frames: &[f32], pos: f64) -> f32 {
-    let at = pos.floor();
-    if at < 0.0 || at >= frames.len() as f64 {
+    let len = frames.len();
+    if len == 0 {
         return 0.0;
     }
-    let at = at as usize;
-    let next = (at + 1).min(frames.len() - 1);
-    let frac = (pos - at as f64) as f32;
-    frames[at] + (frames[next] - frames[at]) * frac
+    let at = pos.floor();
+    if at < 0.0 || at >= len as f64 {
+        return 0.0;
+    }
+    let i = at as usize;
+    let t = (pos - at) as f32;
+    let y0 = frames[i.saturating_sub(1)];
+    let y1 = frames[i];
+    let y2 = frames[(i + 1).min(len - 1)];
+    let y3 = frames[(i + 2).min(len - 1)];
+    let c0 = y1;
+    let c1 = 0.5 * (y2 - y0);
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    ((c3 * t + c2) * t + c1) * t + c0
 }
 
-/// Where a new grain should start: near `nominal`, at the offset whose waveform
-/// best continues what `previous` is about to play, so the overlap adds in
-/// phase instead of combing.
-fn best_grain_start(frames: &[f32], nominal: f64, previous: f64, step: f64) -> f64 {
-    let points = GRAIN_HOP as usize / GRAIN_COMPARE_STRIDE;
-    let mut best = nominal.max(0.0);
-    let mut best_score = f32::NEG_INFINITY;
-    let mut shift = -GRAIN_SEARCH;
-    while shift <= GRAIN_SEARCH {
-        let start = nominal + shift as f64;
-        if start >= 0.0 {
-            let mut dot = 0.0f32;
-            let mut energy = 0.0f32;
-            for k in 0..points {
-                let offset = (k * GRAIN_COMPARE_STRIDE) as f64 * step;
-                let candidate = read_at(frames, start + offset);
-                dot += candidate * read_at(frames, previous + offset);
-                energy += candidate * candidate;
-            }
-            let score = dot / (energy + 1e-6).sqrt();
-            if score > best_score {
-                best_score = score;
-                best = start;
-            }
+fn read_directional(frames: &[f32], pos: f64, reverse: bool, offset: f64, reverse_end: f64) -> f32 {
+    let actual = if reverse {
+        reverse_end - (pos - offset)
+    } else {
+        pos
+    };
+    read_at(frames, actual)
+}
+
+/// Pre-allocated `signalsmith-stretch` instance and scratch buffers for one track.
+struct StretchCtx<'a> {
+    frames: &'a [f32],
+    ratio: f64,
+    warp: f64,
+    reverse_end: f64,
+}
+
+struct ComplexStretcher {
+    stretch: signalsmith_stretch::Stretch,
+    in_buf: Box<[f32]>,
+    out_buf: Box<[f32]>,
+    out_read: usize,
+    out_len: usize,
+    in_pos: f64,
+    in_accum: f64,
+    primed: bool,
+    last_transpose: f32,
+    last_slot: Slot,
+    last_reverse: bool,
+}
+
+impl ComplexStretcher {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            stretch: signalsmith_stretch::Stretch::preset_default(1, sample_rate.max(1)),
+            in_buf: vec![0.0; COMPLEX_IN_CAP].into_boxed_slice(),
+            out_buf: vec![0.0; COMPLEX_OUT_CHUNK].into_boxed_slice(),
+            out_read: 0,
+            out_len: 0,
+            in_pos: 0.0,
+            in_accum: 0.0,
+            primed: false,
+            last_transpose: 0.0,
+            last_slot: NO_SLOT,
+            last_reverse: false,
         }
-        shift += GRAIN_SEARCH_STRIDE as i64;
     }
-    best
+
+    fn reset(&mut self) {
+        self.primed = false;
+        self.out_read = 0;
+        self.out_len = 0;
+        self.in_accum = 0.0;
+        self.last_slot = NO_SLOT;
+    }
+
+    fn prime(&mut self, ctx: &StretchCtx<'_>, player: &SamplePlayer, in_rate: f64) {
+        self.stretch.reset();
+        self.stretch
+            .set_transpose_factor_semitones(player.transpose_semitones, None);
+        self.last_transpose = player.transpose_semitones;
+        self.last_slot = player.slot;
+        self.last_reverse = player.reverse;
+        let pre_roll = (self.stretch.input_latency() + 256).min(self.in_buf.len());
+        let start = player.position - pre_roll as f64 * ctx.ratio;
+        for k in 0..pre_roll {
+            self.in_buf[k] = read_directional(
+                ctx.frames,
+                start + k as f64 * ctx.ratio,
+                player.reverse,
+                player.offset,
+                ctx.reverse_end,
+            );
+        }
+        self.stretch.seek(&self.in_buf[..pre_roll], in_rate);
+        self.in_pos = player.position;
+        self.in_accum = 0.0;
+        self.out_read = 0;
+        self.out_len = 0;
+        self.primed = true;
+    }
+
+    fn refill(&mut self, ctx: &StretchCtx<'_>, player: &SamplePlayer, in_rate: f64) {
+        let out_n = COMPLEX_OUT_CHUNK;
+        self.in_accum += out_n as f64 * in_rate;
+        let in_n = (self.in_accum.floor() as usize).min(self.in_buf.len());
+        self.in_accum -= in_n as f64;
+        for k in 0..in_n {
+            self.in_buf[k] = read_directional(
+                ctx.frames,
+                self.in_pos + k as f64 * ctx.ratio,
+                player.reverse,
+                player.offset,
+                ctx.reverse_end,
+            );
+        }
+        self.in_pos += in_n as f64 * ctx.ratio;
+        self.stretch
+            .process(&self.in_buf[..in_n], &mut self.out_buf[..out_n]);
+        self.out_read = 0;
+        self.out_len = out_n;
+    }
+
+    fn next_frame(&mut self, ctx: &StretchCtx<'_>, player: &SamplePlayer) -> f32 {
+        let in_rate = (player.rate * ctx.warp).clamp(0.125, 8.0);
+        let max_drift = (COMPLEX_OUT_CHUNK as f64) * player.step * ctx.warp * 2.0 + 64.0;
+        if !self.primed
+            || self.last_slot != player.slot
+            || self.last_reverse != player.reverse
+            || (self.in_pos - player.position).abs() > max_drift
+        {
+            self.prime(ctx, player, in_rate);
+        } else if (player.transpose_semitones - self.last_transpose).abs() > 1e-4 {
+            self.stretch
+                .set_transpose_factor_semitones(player.transpose_semitones, None);
+            self.last_transpose = player.transpose_semitones;
+        }
+        if self.out_read >= self.out_len {
+            self.refill(ctx, player, in_rate);
+        }
+        let sample = self.out_buf[self.out_read];
+        self.out_read += 1;
+        sample
+    }
 }
 
 /// One track's sample voice: where its slot is playing, and how fast it moves.
@@ -616,26 +709,35 @@ fn best_grain_start(frames: &[f32], nominal: f64, previous: f64, step: f64) -> f
 struct SamplePlayer {
     slot: Slot,
     position: f64,
+    offset: f64,
     step: f64,
+    rate: f64,
     gain: f32,
     pitch: u8,
     /// Which block started this voice, so a block's end cannot release another
     /// block's sample.
-    tag: u8,
+    tag: u32,
     /// Remaining amplitude of the release fade, 1.0 while held.
     level: f32,
     /// Per-frame change in `level`; negative once the voice is releasing.
     level_step: f32,
     /// Tempo the material was laid out at, or zero to play unwarped.
     warp_base: f32,
+    warp_mode: WarpMode,
+    transpose_semitones: f32,
+    reverse: bool,
     elapsed_frames: f64,
     block_frames: f64,
     fade_in_frames: f64,
     fade_out_frames: f64,
-    grains: [Grain; 2],
-    next_grain: usize,
-    spawn_in: u32,
-    grains_live: bool,
+    stretch_mix: f32,
+    beats_slice_start: f64,
+    beats_slice_end: f64,
+    beats_play_pos: f64,
+    beats_xfade_pos: f64,
+    beats_xfade_left: u32,
+    beats_xfade_total: u32,
+    beats_active: bool,
 }
 
 impl SamplePlayer {
@@ -643,21 +745,30 @@ impl SamplePlayer {
     const IDLE: SamplePlayer = SamplePlayer {
         slot: NO_SLOT,
         position: 0.0,
+        offset: 0.0,
         step: 1.0,
+        rate: 1.0,
         gain: 0.0,
         pitch: 0,
         tag: 0,
         level: 1.0,
         level_step: 0.0,
         warp_base: 0.0,
+        warp_mode: WarpMode::Off,
+        transpose_semitones: 0.0,
+        reverse: false,
         elapsed_frames: 0.0,
         block_frames: 0.0,
         fade_in_frames: 0.0,
         fade_out_frames: 0.0,
-        grains: [Grain::DONE; 2],
-        next_grain: 0,
-        spawn_in: 0,
-        grains_live: false,
+        stretch_mix: 0.0,
+        beats_slice_start: 0.0,
+        beats_slice_end: 0.0,
+        beats_play_pos: 0.0,
+        beats_xfade_pos: 0.0,
+        beats_xfade_left: 0,
+        beats_xfade_total: 1,
+        beats_active: false,
     };
 
     fn fade_envelope(&self) -> f32 {
@@ -680,48 +791,168 @@ impl SamplePlayer {
     /// How much faster than real time the material's position must advance to
     /// stay on the grid at `tempo`, or one when the voice is not warped.
     fn warp_factor(&self, tempo: f32) -> f64 {
-        if self.warp_base > 0.0 && tempo.is_finite() && tempo > 0.0 {
-            f64::from(tempo) / f64::from(self.warp_base)
+        if self.warp_mode != WarpMode::Off
+            && self.warp_base > 0.0
+            && tempo.is_finite()
+            && tempo > 0.0
+        {
+            (f64::from(tempo) / f64::from(self.warp_base)).clamp(0.125, 8.0)
         } else {
             1.0
         }
     }
 
-    /// Next frame of the time-stretched voice. The grains read the material at
-    /// the voice's own pitch while their starts follow the stretched position.
-    fn stretched_frame(&mut self, frames: &[f32]) -> f32 {
-        if !self.grains_live {
-            self.grains = [
-                Grain {
-                    pos: self.position,
-                    age: GRAIN_HOP,
-                },
-                Grain::DONE,
-            ];
-            self.next_grain = 1;
-            self.spawn_in = 0;
-            self.grains_live = true;
+    fn pitch_factor(&self) -> f64 {
+        if self.transpose_semitones.is_finite() && self.transpose_semitones.abs() > 1e-5 {
+            2.0f64.powf(f64::from(self.transpose_semitones) / 12.0)
+        } else {
+            1.0
         }
-        if self.spawn_in == 0 {
-            let other = self.grains[self.next_grain ^ 1];
-            let start = best_grain_start(frames, self.position, other.pos, self.step);
-            self.grains[self.next_grain] = Grain { pos: start, age: 0 };
-            self.next_grain ^= 1;
-            self.spawn_in = GRAIN_HOP;
+    }
+
+    fn reverse_end(&self, frames_len: usize, warp: f64) -> f64 {
+        let len = frames_len as f64;
+        if len <= 0.0 {
+            return 0.0;
         }
-        self.spawn_in -= 1;
-        let mut out = 0.0f32;
-        for grain in &mut self.grains {
-            if grain.age >= GRAIN_FRAMES {
-                continue;
+        let span = if self.block_frames > 0.0 {
+            let speed = match self.warp_mode {
+                WarpMode::Off => self.step * self.pitch_factor(),
+                WarpMode::RePitch => self.step * warp * self.pitch_factor(),
+                WarpMode::Beats | WarpMode::Complex => self.step * warp,
+            };
+            self.block_frames * speed
+        } else {
+            (len - self.offset).max(0.0)
+        };
+        ((self.offset + span).min(len) - 1.0).max(0.0)
+    }
+
+    fn want_stretch(&self, warp: f64) -> bool {
+        match self.warp_mode {
+            WarpMode::Off | WarpMode::RePitch => false,
+            WarpMode::Beats => (warp - 1.0).abs() > WARP_DEAD_ZONE,
+            WarpMode::Complex => {
+                (warp - 1.0).abs() > WARP_DEAD_ZONE || self.transpose_semitones.abs() > 1e-3
             }
-            let phase = grain.age as f32 / GRAIN_FRAMES as f32;
-            let window = 0.5 - 0.5 * (std::f32::consts::TAU * phase).cos();
-            out += window * read_at(frames, grain.pos);
-            grain.age += 1;
-            grain.pos += self.step;
         }
-        out
+    }
+
+    fn slice_bounds(&self, pos: f64, len: f64, transients: &[u32], slot_rate: f64) -> (f64, f64) {
+        if transients.len() > 1 {
+            let pp = transients.partition_point(|&t| f64::from(t) <= pos);
+            let idx = pp.saturating_sub(1);
+            let start = f64::from(transients[idx]);
+            let end = transients.get(idx + 1).map_or(len, |&t| f64::from(t));
+            return (start, end.max(start + 1.0));
+        }
+        let base_bpm = if self.warp_base > 0.0 {
+            f64::from(self.warp_base)
+        } else {
+            120.0
+        };
+        let grid = (60.0 / base_bpm * slot_rate * 0.25).clamp(1024.0, 22_050.0);
+        let idx = (pos / grid).floor().max(0.0);
+        let start = idx * grid;
+        (start, ((idx + 1.0) * grid).min(len).max(start + 1.0))
+    }
+
+    fn update_beats_slice(&mut self, s_start: f64, s_end: f64, pos: f64, xfade_len: u32) {
+        if !self.beats_active {
+            self.beats_slice_start = s_start;
+            self.beats_slice_end = s_end;
+            self.beats_play_pos = pos;
+            self.beats_xfade_left = 0;
+            self.beats_xfade_total = xfade_len;
+            self.beats_active = true;
+        } else if (s_start - self.beats_slice_start).abs() > 0.5 {
+            self.beats_xfade_pos = self.beats_play_pos;
+            self.beats_xfade_total = xfade_len;
+            self.beats_xfade_left = xfade_len;
+            self.beats_slice_start = s_start;
+            self.beats_slice_end = s_end;
+            self.beats_play_pos = s_start;
+        }
+    }
+
+    fn read_beats_current(&mut self, ctx: &StretchCtx<'_>, slot_rate: f64, slice_step: f64) -> f32 {
+        if self.beats_play_pos >= self.beats_slice_end {
+            return 0.0;
+        }
+        let raw = read_directional(
+            ctx.frames,
+            self.beats_play_pos,
+            self.reverse,
+            self.offset,
+            ctx.reverse_end,
+        );
+        let slice_len = (self.beats_slice_end - self.beats_slice_start).max(1.0);
+        let tail_fade = (slot_rate * 0.005).min(slice_len * 0.25);
+        let rem = self.beats_slice_end - self.beats_play_pos;
+        let env = if tail_fade > 1.0 && rem < tail_fade {
+            let t = (rem / tail_fade).clamp(0.0, 1.0) as f32;
+            t * t * (3.0 - 2.0 * t)
+        } else {
+            1.0
+        };
+        self.beats_play_pos = (self.beats_play_pos + slice_step).min(self.beats_slice_end);
+        raw * env
+    }
+
+    fn beats_frame(&mut self, ctx: &StretchCtx<'_>, transients: &[u32], sample_rate: f32) -> f32 {
+        let len = ctx.frames.len() as f64;
+        let slot_rate = (ctx.ratio * f64::from(sample_rate)).max(1.0);
+        let pos = self.position.clamp(0.0, len);
+        let (s_start, s_end) = self.slice_bounds(pos, len, transients, slot_rate);
+        let slice_step = self.step * self.pitch_factor();
+        let xfade_len = ((sample_rate * 0.004).round() as u32).max(16);
+        self.update_beats_slice(s_start, s_end, pos, xfade_len);
+        let current = self.read_beats_current(ctx, slot_rate, slice_step);
+        if self.beats_xfade_left > 0 {
+            let old = read_directional(
+                ctx.frames,
+                self.beats_xfade_pos,
+                self.reverse,
+                self.offset,
+                ctx.reverse_end,
+            );
+            self.beats_xfade_pos += slice_step;
+            let t = 1.0 - (self.beats_xfade_left as f32 / self.beats_xfade_total.max(1) as f32);
+            let s = t * t * (3.0 - 2.0 * t);
+            self.beats_xfade_left -= 1;
+            return old * (1.0 - s) + current * s;
+        }
+        current
+    }
+
+    fn apply_cue_fields(&mut self, tag: u32, cue: SampleCue, gain: f32, ratio: f64) -> bool {
+        let rate = if cue.rate.is_finite() && cue.rate > 0.0 {
+            f64::from(cue.rate)
+        } else {
+            1.0
+        };
+        let reset = self.warp_mode != cue.warp_mode || self.reverse != cue.reverse;
+        self.tag = tag;
+        self.rate = rate;
+        self.step = ratio * rate;
+        self.gain = gain.max(0.0);
+        self.warp_base = if cue.source_bpm.is_finite() && cue.source_bpm > 0.0 {
+            cue.source_bpm
+        } else {
+            0.0
+        };
+        self.warp_mode = cue.warp_mode;
+        self.transpose_semitones = if cue.transpose_semitones.is_finite() {
+            cue.transpose_semitones.clamp(-48.0, 48.0)
+        } else {
+            0.0
+        };
+        self.reverse = cue.reverse;
+        self.elapsed_frames = cue.elapsed_frames.max(0.0);
+        self.block_frames = cue.block_frames.max(0.0);
+        self.fade_in_frames = cue.fade_in_frames.max(0.0);
+        self.fade_out_frames = cue.fade_out_frames.max(0.0);
+        reset
     }
 
     /// Whether the player currently has a slot to read.
@@ -731,22 +962,25 @@ impl SamplePlayer {
 }
 
 /// The interpolated frame the player sits on, or `None` once it has run out.
-fn sample_at(player: &SamplePlayer, pool: &SamplePool) -> Option<f32> {
+fn sample_at(player: &SamplePlayer, pool: &SamplePool, reverse_end: f64) -> Option<f32> {
     let frames = pool.frames(player.slot);
-    let at = player.position.floor();
+    let actual = if player.reverse {
+        reverse_end - (player.position - player.offset)
+    } else {
+        player.position
+    };
+    let at = actual.floor();
     if at < 0.0 || at >= frames.len() as f64 {
         return None;
     }
-    let at = at as usize;
-    let next = (at + 1).min(frames.len() - 1);
-    let frac = (player.position - at as f64) as f32;
-    Some(frames[at] + (frames[next] - frames[at]) * frac)
+    Some(read_at(frames, actual))
 }
 
 /// One track's voices, insert chain and mixer state.
 struct TrackVoices {
     voices: [Voice; MAX_VOICES],
     sample: SamplePlayer,
+    stretcher: ComplexStretcher,
     effects: TrackEffects,
     instrument: Instrument,
     rates: EnvRates,
@@ -763,6 +997,7 @@ impl TrackVoices {
         Self {
             voices: [Voice::IDLE; MAX_VOICES],
             sample: SamplePlayer::IDLE,
+            stretcher: ComplexStretcher::new(sample_rate as u32),
             effects: TrackEffects::new(sample_rate),
             instrument,
             rates: EnvRates::from(&instrument, sample_rate),
@@ -830,6 +1065,19 @@ pub const RELEASE_FADE_FRAMES: u32 = 221;
 ///
 /// Each track carries both its synth voices and one sample voice; the two are
 /// summed into the track's mono mix.
+/// Real-time stereo master bus metering values.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MasterMetrics {
+    pub level_l: f32,
+    pub level_r: f32,
+    pub peak_l: f32,
+    pub peak_r: f32,
+    pub rms_l: f32,
+    pub rms_r: f32,
+    pub correlation: f32,
+}
+
+/// A pre-allocated, allocation-free polyphonic synthesizer.
 pub struct SynthEngine {
     sample_rate: f32,
     tracks: Box<[TrackVoices]>,
@@ -839,7 +1087,17 @@ pub struct SynthEngine {
     master: f32,
     master_effects: TrackEffects,
     master_meter: LevelMeter,
+    master_meter_l: LevelMeter,
+    master_meter_r: LevelMeter,
     master_peak: f32,
+    master_peak_l: f32,
+    master_peak_r: f32,
+    master_sum_l2: f32,
+    master_sum_r2: f32,
+    master_sum_lr: f32,
+    master_rms_l: f32,
+    master_rms_r: f32,
+    master_correlation: f32,
     meter_frames: usize,
     rng: u32,
     pool: SamplePool,
@@ -869,7 +1127,17 @@ impl SynthEngine {
             master: 0.85,
             master_effects: TrackEffects::new(sr),
             master_meter: LevelMeter::default(),
+            master_meter_l: LevelMeter::default(),
+            master_meter_r: LevelMeter::default(),
             master_peak: 0.0,
+            master_peak_l: 0.0,
+            master_peak_r: 0.0,
+            master_sum_l2: 0.0,
+            master_sum_r2: 0.0,
+            master_sum_lr: 0.0,
+            master_rms_l: 0.0,
+            master_rms_r: 0.0,
+            master_correlation: 1.0,
             meter_frames: 0,
             rng: 0x1234_5678,
             pool: SamplePool::new(sr),
@@ -1043,6 +1311,10 @@ impl SynthEngine {
         self.pool.push(message);
     }
 
+    fn release_fade_frames(&self) -> f32 {
+        (self.sample_rate * 0.005).round().max(1.0)
+    }
+
     /// Start a sample voice on `track`, entered into `slot` where `cue` says.
     ///
     /// Returns `false`, changing nothing, when the track is not one of the
@@ -1057,7 +1329,7 @@ impl SynthEngine {
         slot: Slot,
         cue: SampleCue,
         gain: f32,
-        tag: u8,
+        tag: u32,
     ) -> bool {
         self.play_sample_faded(track, pitch, slot, cue, gain, tag, false)
     }
@@ -1070,13 +1342,14 @@ impl SynthEngine {
         slot: Slot,
         cue: SampleCue,
         gain: f32,
-        tag: u8,
+        tag: u32,
         fade_in: bool,
     ) -> bool {
         if track >= self.track_count || slot == NO_SLOT || gain <= 0.0 || !self.pool.is_ready(slot)
         {
             return false;
         }
+        let frames_len = self.pool.frames(slot).len();
         let ratio = f64::from(self.pool.ratio(slot));
         let rate = if cue.rate.is_finite() && cue.rate > 0.0 {
             f64::from(cue.rate)
@@ -1090,38 +1363,79 @@ impl SynthEngine {
         } else {
             0.0
         };
-        let warp = if source_bpm > 0.0 {
-            f64::from(self.tempo) / f64::from(source_bpm)
+        let transpose = if cue.transpose_semitones.is_finite() {
+            cue.transpose_semitones.clamp(-48.0, 48.0)
+        } else {
+            0.0
+        };
+        let warp = if cue.warp_mode != WarpMode::Off && source_bpm > 0.0 && self.tempo > 0.0 {
+            (f64::from(self.tempo) / f64::from(source_bpm)).clamp(0.125, 8.0)
         } else {
             1.0
         };
-        let position = offset + cue.elapsed_frames.max(0.0) * ratio * rate * warp;
+        let pitch_factor = if transpose.abs() > 1e-5 {
+            2.0f64.powf(f64::from(transpose) / 12.0)
+        } else {
+            1.0
+        };
+        let advance_per_frame = match cue.warp_mode {
+            WarpMode::Off => ratio * rate * pitch_factor,
+            WarpMode::RePitch => ratio * rate * warp * pitch_factor,
+            WarpMode::Beats | WarpMode::Complex => ratio * rate * warp,
+        };
+        let position = offset + cue.elapsed_frames.max(0.0) * advance_per_frame;
+        let fade_frames = self.release_fade_frames();
         let (level, level_step) = if fade_in {
-            (0.0, 1.0 / RELEASE_FADE_FRAMES as f32)
+            (0.0, 1.0 / fade_frames)
         } else {
             (1.0, 0.0)
         };
-        let player = &mut self.tracks[track].sample;
-        let was_idle = !player.playing();
-        *player = SamplePlayer {
+        let mut candidate = SamplePlayer {
             slot,
             position,
+            offset,
             step: ratio * rate,
+            rate,
             gain,
             pitch,
             tag,
             level,
             level_step,
             warp_base: source_bpm,
+            warp_mode: cue.warp_mode,
+            transpose_semitones: transpose,
+            reverse: cue.reverse,
             elapsed_frames: cue.elapsed_frames.max(0.0),
             block_frames: cue.block_frames.max(0.0),
             fade_in_frames: cue.fade_in_frames.max(0.0),
             fade_out_frames: cue.fade_out_frames.max(0.0),
-            grains: [Grain::DONE; 2],
-            next_grain: 0,
-            spawn_in: 0,
-            grains_live: false,
+            stretch_mix: 0.0,
+            beats_slice_start: 0.0,
+            beats_slice_end: 0.0,
+            beats_play_pos: 0.0,
+            beats_xfade_pos: 0.0,
+            beats_xfade_left: 0,
+            beats_xfade_total: 1,
+            beats_active: false,
         };
+        let reverse_end = candidate.reverse_end(frames_len, warp);
+        let initial_actual = if candidate.reverse {
+            reverse_end - (candidate.position - candidate.offset)
+        } else {
+            candidate.position
+        };
+        if initial_actual < 0.0 || initial_actual >= frames_len as f64 {
+            return false;
+        }
+        candidate.stretch_mix = if candidate.want_stretch(warp) {
+            1.0
+        } else {
+            0.0
+        };
+        let track_voices = &mut self.tracks[track];
+        let was_idle = !track_voices.sample.playing();
+        track_voices.sample = candidate;
+        track_voices.stretcher.reset();
         if was_idle {
             self.active_voices += 1;
         }
@@ -1134,20 +1448,21 @@ impl SynthEngine {
     /// sample longer than its block is cut with the block rather than running
     /// on. A mismatch is ignored, which is what keeps a block ending from
     /// silencing the sample a later block started.
-    pub fn release_sample(&mut self, track: usize, tag: u8) -> bool {
+    pub fn release_sample(&mut self, track: usize, tag: u32) -> bool {
         if track >= self.track_count {
             return false;
         }
+        let fade_frames = self.release_fade_frames();
         let player = &mut self.tracks[track].sample;
         if !player.playing() || player.tag != tag || player.level_step < 0.0 {
             return false;
         }
-        player.level_step = -1.0 / RELEASE_FADE_FRAMES as f32;
+        player.level_step = -1.0 / fade_frames;
         true
     }
 
     /// Re-tag `track`'s sample voice, after the lane re-sorted under it.
-    pub fn retag_sample(&mut self, track: usize, tag: u8) {
+    pub fn retag_sample(&mut self, track: usize, tag: u32) {
         if track < self.track_count {
             self.tracks[track].sample.tag = tag;
         }
@@ -1166,6 +1481,25 @@ impl SynthEngine {
             player.block_frames = block_frames.max(0.0);
             player.fade_in_frames = fade_in_frames.max(0.0);
             player.fade_out_frames = fade_out_frames.max(0.0);
+        }
+    }
+
+    /// Sync live block edits and tempo changes onto `track`'s playing sample voice.
+    pub fn sync_sample(&mut self, track: usize, tag: u32, cue: SampleCue, gain: f32) {
+        if track >= self.track_count {
+            return;
+        }
+        let slot = self.tracks[track].sample.slot;
+        if slot == NO_SLOT {
+            return;
+        }
+        let ratio = f64::from(self.pool.ratio(slot));
+        let offset = f64::from(cue.offset_seconds.max(0.0)) * ratio * f64::from(self.sample_rate);
+        let tv = &mut self.tracks[track];
+        tv.sample.offset = offset;
+        if tv.sample.apply_cue_fields(tag, cue, gain, ratio) {
+            tv.sample.beats_active = false;
+            tv.stretcher.reset();
         }
     }
 
@@ -1235,6 +1569,19 @@ impl SynthEngine {
     /// Smoothed level of the master bus.
     pub fn master_level(&self) -> f32 {
         self.master_meter.level()
+    }
+
+    /// Stereo peak, held peak, RMS, and phase correlation of the master bus.
+    pub fn master_metrics(&self) -> MasterMetrics {
+        MasterMetrics {
+            level_l: self.master_meter_l.level(),
+            level_r: self.master_meter_r.level(),
+            peak_l: self.master_meter_l.peak(),
+            peak_r: self.master_meter_r.peak(),
+            rms_l: self.master_rms_l,
+            rms_r: self.master_rms_r,
+            correlation: self.master_correlation,
+        }
     }
 
     /// Drain incoming effect instances into the tracks' incoming slots.
@@ -1404,9 +1751,7 @@ impl SynthEngine {
                     let remaining_beats = f64::from(note.end_beats) - beats;
                     let remaining_frames =
                         (remaining_beats * frames_per_beat).round().max(0.0) as u32;
-                    if remaining_frames < voice.gate_left {
-                        voice.gate_left = remaining_frames;
-                    }
+                    voice.gate_left = remaining_frames;
                 }
                 None => {
                     voice.gate_left = 0;
@@ -1418,10 +1763,11 @@ impl SynthEngine {
 
     /// Begin the release fade on every playing sample voice.
     fn release_all_samples(&mut self) {
+        let fade_frames = self.release_fade_frames();
         for track in &mut self.tracks[..self.track_count] {
             let player = &mut track.sample;
             if player.playing() && player.level_step >= 0.0 {
-                player.level_step = -1.0 / RELEASE_FADE_FRAMES as f32;
+                player.level_step = -1.0 / fade_frames;
             }
         }
     }
@@ -1453,17 +1799,40 @@ impl SynthEngine {
     pub fn process_frame(&mut self, peaks: &mut [f32; MAX_TRACKS]) -> (f32, f32) {
         self.scope_sample = 0.0;
         if self.active_voices == 0 && !self.is_ringing() {
-            if self.master_meter.level() > 1e-4 || self.master_peak > 0.0 {
+            if self.master_meter.level() > 1e-4
+                || self.master_peak > 0.0
+                || self.master_rms_l > 1e-4
+                || self.master_rms_r > 1e-4
+            {
                 self.meter_frames += 1;
                 let chunk_frames = ((self.sample_rate / 60.0) as usize).max(1);
                 if self.meter_frames >= chunk_frames {
                     self.meter_frames = 0;
                     self.master_meter.update(self.master_peak);
+                    self.master_meter_l.update(self.master_peak_l);
+                    self.master_meter_r.update(self.master_peak_r);
+                    self.master_rms_l *= 0.85;
+                    self.master_rms_r *= 0.85;
                     self.master_peak = 0.0;
+                    self.master_peak_l = 0.0;
+                    self.master_peak_r = 0.0;
+                    self.master_sum_l2 = 0.0;
+                    self.master_sum_r2 = 0.0;
+                    self.master_sum_lr = 0.0;
                 }
             } else {
                 self.master_meter = LevelMeter::default();
+                self.master_meter_l = LevelMeter::default();
+                self.master_meter_r = LevelMeter::default();
                 self.master_peak = 0.0;
+                self.master_peak_l = 0.0;
+                self.master_peak_r = 0.0;
+                self.master_rms_l = 0.0;
+                self.master_rms_r = 0.0;
+                self.master_correlation = 1.0;
+                self.master_sum_l2 = 0.0;
+                self.master_sum_r2 = 0.0;
+                self.master_sum_lr = 0.0;
                 self.meter_frames = 0;
             }
             return (0.0, 0.0);
@@ -1476,9 +1845,6 @@ impl SynthEngine {
             any_solo,
             master,
             master_effects,
-            master_meter,
-            master_peak,
-            meter_frames,
             rng,
             active_voices,
             tempo,
@@ -1505,17 +1871,59 @@ impl SynthEngine {
                 v_r += sr_out;
             }
 
+            let target = if instrument.enabled { 1.0f32 } else { 0.0f32 };
+            if track.enabled_gain < target {
+                track.enabled_gain = (track.enabled_gain + (1.0 / 128.0)).min(target);
+            } else if track.enabled_gain > target {
+                track.enabled_gain = (track.enabled_gain - (1.0 / 128.0)).max(target);
+            }
+            v_l *= track.enabled_gain * instrument.gain;
+            v_r *= track.enabled_gain * instrument.gain;
+
             if track.sample.playing() {
-                match sample_at(&track.sample, pool) {
-                    Some(frame) => {
-                        let warp = track.sample.warp_factor(*tempo);
-                        let stretching = (warp - 1.0).abs() > WARP_DEAD_ZONE;
-                        let frame = if stretching {
-                            let frames = pool.frames(track.sample.slot);
-                            track.sample.stretched_frame(frames)
+                let slot = track.sample.slot;
+                let frames = pool.frames(slot);
+                let warp = track.sample.warp_factor(*tempo);
+                let reverse_end = track.sample.reverse_end(frames.len(), warp);
+                match sample_at(&track.sample, pool, reverse_end) {
+                    Some(direct_frame) => {
+                        let want_stretch = track.sample.want_stretch(warp);
+                        let xfade_step = 1.0 / (*sample_rate * 0.005).round().max(1.0);
+                        if want_stretch {
+                            track.sample.stretch_mix =
+                                (track.sample.stretch_mix + xfade_step).min(1.0);
                         } else {
-                            track.sample.grains_live = false;
-                            frame
+                            track.sample.stretch_mix =
+                                (track.sample.stretch_mix - xfade_step).max(0.0);
+                        }
+                        let mix = track.sample.stretch_mix;
+                        let frame = if mix <= 0.0 {
+                            track.sample.beats_active = false;
+                            track.stretcher.primed = false;
+                            direct_frame
+                        } else {
+                            let ctx = StretchCtx {
+                                frames,
+                                ratio: f64::from(pool.ratio(slot)),
+                                warp,
+                                reverse_end,
+                            };
+                            let stretched = match track.sample.warp_mode {
+                                WarpMode::Beats => track.sample.beats_frame(
+                                    &ctx,
+                                    pool.transients(slot),
+                                    *sample_rate,
+                                ),
+                                WarpMode::Complex => {
+                                    track.stretcher.next_frame(&ctx, &track.sample)
+                                }
+                                WarpMode::Off | WarpMode::RePitch => direct_frame,
+                            };
+                            if mix >= 1.0 {
+                                stretched
+                            } else {
+                                direct_frame * (1.0 - mix) + stretched * mix
+                            }
                         };
                         if track.sample.level_step > 0.0 {
                             track.sample.level =
@@ -1529,6 +1937,7 @@ impl SynthEngine {
                         }
                         if track.sample.level <= 0.0 {
                             track.sample = SamplePlayer::IDLE;
+                            track.stretcher.reset();
                             finished += 1;
                         } else {
                             let fade_env = track.sample.fade_envelope();
@@ -1536,29 +1945,34 @@ impl SynthEngine {
                             v_l += s;
                             v_r += s;
                             track.sample.elapsed_frames += 1.0;
-                            track.sample.position += track.sample.step * warp;
-                            let end = pool.frames(track.sample.slot).len() as f64;
-                            if track.sample.position >= end {
+                            let advance = match track.sample.warp_mode {
+                                WarpMode::Off => track.sample.step * track.sample.pitch_factor(),
+                                WarpMode::RePitch => {
+                                    track.sample.step * warp * track.sample.pitch_factor()
+                                }
+                                WarpMode::Beats | WarpMode::Complex => track.sample.step * warp,
+                            };
+                            track.sample.position += advance;
+                            let next_actual = if track.sample.reverse {
+                                reverse_end - (track.sample.position - track.sample.offset)
+                            } else {
+                                track.sample.position
+                            };
+                            if next_actual < 0.0 || next_actual >= frames.len() as f64 {
                                 track.sample = SamplePlayer::IDLE;
+                                track.stretcher.reset();
                                 finished += 1;
                             }
                         }
                     }
                     None => {
                         track.sample = SamplePlayer::IDLE;
+                        track.stretcher.reset();
                         finished += 1;
                     }
                 }
             }
 
-            let target = if instrument.enabled { 1.0f32 } else { 0.0f32 };
-            if track.enabled_gain < target {
-                track.enabled_gain = (track.enabled_gain + (1.0 / 128.0)).min(target);
-            } else if track.enabled_gain > target {
-                track.enabled_gain = (track.enabled_gain - (1.0 / 128.0)).max(target);
-            }
-            v_l *= track.enabled_gain;
-            v_r *= track.enabled_gain;
             if self.scope_track == Some(ti) {
                 self.scope_sample = 0.5 * (v_l + v_r);
             }
@@ -1571,14 +1985,14 @@ impl SynthEngine {
                 *track_count,
             );
             self.current_frame_outputs[ti] = (l, r);
-            let magnitude = l.abs().max(r.abs()) * track.volume * instrument.gain;
+            let magnitude = l.abs().max(r.abs()) * track.volume;
             if magnitude > peaks[ti] {
                 peaks[ti] = magnitude;
             }
 
             let audible = !track.muted && (!*any_solo || track.solo);
             if audible {
-                let gain = track.volume * instrument.gain;
+                let gain = track.volume;
                 let pan = track.pan;
                 sum_l += l * gain * (0.5 * (1.0 - pan));
                 sum_r += r * gain * (0.5 * (1.0 + pan));
@@ -1595,24 +2009,57 @@ impl SynthEngine {
         let master = *master;
         let out_l = m_l * master;
         let out_r = m_r * master;
-        let peak = out_l.abs().max(out_r.abs());
-        if peak > *master_peak {
-            *master_peak = peak;
-        }
-        *meter_frames += 1;
-        let chunk_frames = ((*sample_rate / 60.0) as usize).max(1);
-        if *meter_frames >= chunk_frames {
-            *meter_frames = 0;
-            if *master_peak == 0.0 && master_meter.level() < 1e-4 {
-                *master_meter = LevelMeter::default();
-            } else {
-                master_meter.update(*master_peak);
-            }
-            *master_peak = 0.0;
-        } else if master_meter.level() == 0.0 && *master_peak > 0.0 {
-            master_meter.update(*master_peak);
-        }
+        self.update_master_meters(out_l, out_r);
         (out_l.clamp(-1.0, 1.0), out_r.clamp(-1.0, 1.0))
+    }
+
+    fn flush_master_chunk(&mut self, n: f32) {
+        if self.master_peak == 0.0 && self.master_meter.level() < 1e-4 {
+            self.master_meter = LevelMeter::default();
+            self.master_meter_l = LevelMeter::default();
+            self.master_meter_r = LevelMeter::default();
+            self.master_rms_l = 0.0;
+            self.master_rms_r = 0.0;
+            self.master_correlation = 1.0;
+            return;
+        }
+        self.master_meter.update(self.master_peak);
+        self.master_meter_l.update(self.master_peak_l);
+        self.master_meter_r.update(self.master_peak_r);
+        self.master_rms_l += ((self.master_sum_l2 / n).sqrt() - self.master_rms_l) * 0.25;
+        self.master_rms_r += ((self.master_sum_r2 / n).sqrt() - self.master_rms_r) * 0.25;
+        let denom = (self.master_sum_l2 * self.master_sum_r2).sqrt();
+        if denom > 1e-9 {
+            let corr = (self.master_sum_lr / denom).clamp(-1.0, 1.0);
+            self.master_correlation += (corr - self.master_correlation) * 0.2;
+        }
+    }
+
+    fn update_master_meters(&mut self, out_l: f32, out_r: f32) {
+        let (abs_l, abs_r) = (out_l.abs(), out_r.abs());
+        self.master_peak = self.master_peak.max(abs_l.max(abs_r));
+        self.master_peak_l = self.master_peak_l.max(abs_l);
+        self.master_peak_r = self.master_peak_r.max(abs_r);
+        self.master_sum_l2 += out_l * out_l;
+        self.master_sum_r2 += out_r * out_r;
+        self.master_sum_lr += out_l * out_r;
+        self.meter_frames += 1;
+        let chunk_frames = ((self.sample_rate / 60.0) as usize).max(1);
+        if self.meter_frames >= chunk_frames {
+            let n = self.meter_frames as f32;
+            self.meter_frames = 0;
+            self.flush_master_chunk(n);
+            self.master_peak = 0.0;
+            self.master_peak_l = 0.0;
+            self.master_peak_r = 0.0;
+            self.master_sum_l2 = 0.0;
+            self.master_sum_r2 = 0.0;
+            self.master_sum_lr = 0.0;
+        } else if self.master_meter.level() == 0.0 && self.master_peak > 0.0 {
+            self.master_meter.update(self.master_peak);
+            self.master_meter_l.update(self.master_peak_l);
+            self.master_meter_r.update(self.master_peak_r);
+        }
     }
 }
 
@@ -1870,6 +2317,7 @@ mod tests {
         load(&mut e, 0, &sine, 44_100.0);
         let cue = SampleCue {
             source_bpm: 120.0,
+            warp_mode: WarpMode::Complex,
             ..SampleCue::START
         };
         assert!(e.play_sample(0, EVENT, 0, cue, 1.0, 0));
@@ -2059,7 +2507,7 @@ mod tests {
         e.set_effects(0, &EffectChain::EMPTY);
         constant(&mut e, 0, 512, 0.5);
         assert!(e.play_sample(0, EVENT, 0, SampleCue::START, 1.0, 0));
-        let gain = 0.7 * Instrument::preset("Lead").gain;
+        let gain = 0.7;
         let pan = 0.3f32;
         let expected_l = (0.5 * gain * (0.5 * (1.0 - pan)) * e.master).clamp(-1.0, 1.0);
         let expected_r = (0.5 * gain * (0.5 * (1.0 + pan)) * e.master).clamp(-1.0, 1.0);
@@ -2067,7 +2515,7 @@ mod tests {
         for _ in 0..256 {
             assert_eq!(e.process_frame(&mut peaks), (expected_l, expected_r));
         }
-        assert!((peaks[0] - 0.35 * Instrument::preset("Lead").gain).abs() < 1e-6);
+        assert!((peaks[0] - 0.35).abs() < 1e-6);
     }
 
     #[test]
@@ -2080,7 +2528,7 @@ mod tests {
         constant(&mut e, 0, 4_096, 0.5);
         assert!(e.play_sample(0, EVENT, 0, SampleCue::START, 1.0, 0));
         let peaks = run(&mut e, 2_048);
-        assert!(peaks[0] > 0.009 && peaks[0] < 0.014, "{}", peaks[0]);
+        assert!(peaks[0] > 0.022 && peaks[0] < 0.028, "{}", peaks[0]);
     }
 
     #[test]
@@ -2545,7 +2993,7 @@ mod tests {
         for _ in 0..600 {
             e.process_frame(&mut peaks);
         }
-        e.note_on(0, 72, 127, 4_000);
+        e.note_on(0, 72, 127, 12_000);
         let mut zc_early = 0usize;
         let mut prev = 0.0f32;
         for _ in 0..400 {

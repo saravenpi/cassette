@@ -15,9 +15,25 @@
 
 	let { path, root, onOpen }: Props = $props();
 
-	const atRoot = $derived(path === null || path === root);
+	const normalizedRoot = $derived(normalizePath(root));
+	const normalizedPath = $derived(normalizePath(path));
+	const atRoot = $derived(normalizedPath === null || normalizedPath === normalizedRoot);
 
 	const crumbs = $derived(crumbsOf(path));
+
+	function normalizePath(value: string | null): string | null {
+		if (value === null) return null;
+		const trimmed = value.replace(/\/+$/, '');
+		return trimmed === '' ? '/' : trimmed;
+	}
+
+	function isWithinRoot(target: string, rootPath: string | null): boolean {
+		if (rootPath === null) return false;
+		const normalizedTarget = normalizePath(target);
+		if (normalizedTarget === null) return false;
+		if (rootPath === '/') return normalizedTarget.startsWith('/');
+		return normalizedTarget === rootPath || normalizedTarget.startsWith(`${rootPath}/`);
+	}
 
 	function crumbsOf(where: string | null): { label: string; path: string }[] {
 		if (where === null) return [];
@@ -32,9 +48,11 @@
 	}
 
 	async function up(): Promise<void> {
-		if (path === null) return;
+		if (path === null || atRoot) return;
 		const parent = await parentOf(path).catch(() => null);
-		if (parent !== null && parent !== path) onOpen(parent);
+		if (parent !== null && parent !== path && isWithinRoot(parent, normalizedRoot)) {
+			onOpen(parent);
+		}
 	}
 </script>
 
@@ -44,7 +62,11 @@
 	{/if}
 	{#each crumbs as crumb (crumb.path)}
 		<span class="sep" aria-hidden="true">&rsaquo;</span>
-		<button class="crumb" onclick={() => onOpen(crumb.path)}>{crumb.label}</button>
+		{#if isWithinRoot(crumb.path, normalizedRoot)}
+			<button class="crumb" onclick={() => onOpen(crumb.path)}>{crumb.label}</button>
+		{:else}
+			<span class="crumb ancestor">{crumb.label}</span>
+		{/if}
 	{/each}
 </nav>
 
@@ -72,6 +94,18 @@
 		color: var(--text);
 		background: var(--surface-hover);
 		filter: none;
+	}
+
+	.crumb.ancestor {
+		display: inline-flex;
+		align-items: center;
+		color: var(--dim);
+		cursor: default;
+	}
+
+	.crumb.ancestor:hover {
+		color: var(--dim);
+		background: transparent;
 	}
 
 	.up {

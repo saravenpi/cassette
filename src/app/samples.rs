@@ -11,14 +11,14 @@ use std::sync::Arc;
 use rtrb::Producer;
 
 use super::App;
-use crate::core::sample::{SampleMsg, Slot};
+use crate::core::sample::{SampleMsg, SampleTable, Slot, detect_transients};
 use crate::core::wav::{self, Sample};
-use crate::models::{Block, TrackKind};
+use crate::models::{Block, TrackKind, WarpMode};
 use crate::ui::view::Cursor;
 
 /// Shortest audio, in seconds, that a fresh block warps to the song's tempo.
 /// Shorter material is a one-shot, and stretching a hit only smears it.
-const WARP_MIN_SECONDS: f64 = 2.0;
+pub(super) const WARP_MIN_SECONDS: f64 = 2.0;
 
 /// Buckets [`peaks`] reduces a waveform to by default.
 pub const WAVEFORM_BUCKETS: usize = 256;
@@ -81,6 +81,7 @@ impl App {
         );
         if seconds >= WARP_MIN_SECONDS {
             block.source_bpm = self.song.bpm();
+            block.warp_mode = WarpMode::Beats;
         }
         let index = self.song.tracks[track_index].insert_block(block);
         self.cursor = Cursor {
@@ -129,11 +130,15 @@ impl App {
         let note = decode_note(&sample);
         let rate = sample.sample_rate;
         let frames: Arc<[f32]> = Arc::from(sample.frames);
+        let transients = detect_transients(&frames, rate);
         let count = frames.len();
         if let Some(producer) = self.producer.as_mut()
-            && !push_load(producer, slot, rate, frames.clone())
+            && !push_load(producer, slot, rate, frames.clone(), transients)
         {
-            let _ = producer.push(SampleMsg::Free { slot });
+            let _ = producer.push(SampleMsg::FreeInto {
+                slot,
+                table: Box::new(SampleTable::with_capacity(1)),
+            });
             self.slots.release(slot);
             return Err(format!(
                 "{path} dropped: another load is still in flight, try again in a moment"
@@ -150,10 +155,14 @@ impl App {
         })
     }
 
-    fn grow_for(&mut self, slot: Slot) -> Result<(), String> {
+    fn drain_sample_returns(&mut self) {
         if let Some(returns) = self.sample_returns.as_mut() {
             while returns.pop().is_ok() {}
         }
+    }
+
+    fn grow_for(&mut self, slot: Slot) -> Result<(), String> {
+        self.drain_sample_returns();
         let Some(table) = self.slots.growth_for(slot) else {
             return Ok(());
         };
@@ -182,6 +191,7 @@ impl App {
     }
 
     pub(crate) fn garbage_collect_samples(&mut self) {
+        self.drain_sample_returns();
         let referenced: std::collections::HashSet<&str> = self
             .song
             .tracks
@@ -201,7 +211,10 @@ impl App {
             self.sample_rates.remove(&slot);
             self.slots.release(slot);
             if let Some(producer) = self.producer.as_mut() {
-                let _ = producer.push(SampleMsg::Free { slot });
+                let _ = producer.push(SampleMsg::FreeInto {
+                    slot,
+                    table: Box::new(SampleTable::with_capacity(1)),
+                });
             }
         }
     }
@@ -439,11 +452,13 @@ fn push_load(
     slot: Slot,
     rate: u32,
     frames: Arc<[f32]>,
+    transients: Arc<[u32]>,
 ) -> bool {
     producer
-        .push(SampleMsg::Load {
+        .push(SampleMsg::LoadWithTransients {
             slot,
             frames,
+            transients,
             rate: rate as f32,
         })
         .is_ok()

@@ -150,7 +150,30 @@
 	{/if}
 
 	<header class="bar">
-		<span class="kind">{detail.view === 'clip' && rollBlock !== null ? 'Clip' : 'Devices'}</span>
+		<div class="view-tabs" role="tablist" aria-label="Detail view">
+			<button
+				type="button"
+				role="tab"
+				class="view-tab"
+				class:active={detail.view === 'clip'}
+				aria-selected={detail.view === 'clip'}
+				title="Clip view (Shift+Tab)"
+				onclick={() => detail.show('clip')}
+			>
+				Clip
+			</button>
+			<button
+				type="button"
+				role="tab"
+				class="view-tab"
+				class:active={detail.view === 'devices'}
+				aria-selected={detail.view === 'devices'}
+				title="Devices view (Shift+Tab)"
+				onclick={() => detail.show('devices')}
+			>
+				Devices
+			</button>
+		</div>
 		<span class="eyebrow">{shownTrack?.name ?? ''}</span>
 		{#if detail.view === 'clip' && rollBlock !== null}
 			<span class="title">{rollBlock.name}</span>
@@ -230,12 +253,32 @@
 		background: var(--surface);
 	}
 
-	.kind {
-		padding: 0 10px 0 0;
-		font-size: 11px;
-		letter-spacing: 0.14em;
+	.view-tabs {
+		display: inline-flex;
+		align-items: center;
+		gap: 2px;
+	}
+
+	.view-tab {
+		height: 22px;
+		padding: 0 8px;
+		font-size: 10px;
+		letter-spacing: 0.12em;
 		text-transform: uppercase;
+		background: transparent;
+		border: 1px solid var(--border);
+		color: var(--text-subtle);
+	}
+
+	.view-tab:hover {
 		color: var(--text);
+		background: var(--surface-hover);
+	}
+
+	.view-tab.active {
+		background: var(--green);
+		border-color: var(--green);
+		color: var(--on-green);
 	}
 
 	.eyebrow {

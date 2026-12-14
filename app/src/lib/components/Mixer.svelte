@@ -7,22 +7,27 @@
 
 	import { MAX_TRACKS } from '$lib/geometry';
 	import { session } from '$lib/session.svelte';
+	import { trackSelection } from '$lib/trackSelection.svelte';
+	import { MASTER_TRACK } from '$lib/wire';
 	import ChannelStrip from './ChannelStrip.svelte';
 	import MasterStrip from './MasterStrip.svelte';
 
 	const snapshot = $derived(session.snapshot);
 	const tracks = $derived(snapshot?.tracks ?? []);
 	const selectedTrack = $derived(session.selectedTrack);
-	const isMaster = $derived(selectedTrack === 999);
+	const isMaster = $derived(selectedTrack === MASTER_TRACK);
 
 	let stripsContainer = $state<HTMLDivElement | null>(null);
 
 	function onTrackSelect(index: number, event: MouseEvent): void {
-		session.selectTrack(index);
+		session.selectTrack(index, {
+			shift: event.shiftKey,
+			toggle: event.metaKey || event.ctrlKey
+		});
 	}
 
 	function onMasterSelect(): void {
-		session.selectTrack(999);
+		session.selectTrack(MASTER_TRACK);
 	}
 
 	function addTrack(kind: 'midi' | 'audio'): void {
@@ -30,7 +35,7 @@
 	}
 
 	$effect(() => {
-		if (selectedTrack !== 999 && stripsContainer) {
+		if (selectedTrack !== MASTER_TRACK && stripsContainer) {
 			const strip = stripsContainer.querySelector<HTMLElement>(`[data-strip-index="${selectedTrack}"]`);
 			if (strip) {
 				if (typeof strip.scrollIntoView === 'function') {
@@ -56,7 +61,7 @@
 			<ChannelStrip
 				{track}
 				{index}
-				selected={!isMaster && selectedTrack === index}
+				selected={!isMaster && (selectedTrack === index || trackSelection.isSelected(index))}
 				onselect={(e) => onTrackSelect(index, e)}
 			/>
 		{/each}

@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::models::instrument::{FilterMode, LfoTarget};
-use crate::models::{Arp, EffectKind, Note, TrackKind, Waveform};
+use crate::models::{Arp, EffectKind, Note, TrackKind, WarpMode, Waveform};
 
 /// A rectangle of the arrangement: a run of tracks and a span of beats.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -489,6 +489,36 @@ pub enum Event {
     ConsolidateBlocks {
         blocks: Vec<TrackBlock>,
     },
+    /// Set how an audio block warps when song tempo changes.
+    SetBlockWarpMode {
+        track: usize,
+        block: usize,
+        warp_mode: WarpMode,
+    },
+    /// Set per-clip gain in decibels (`-24.0..=24.0`).
+    SetBlockGain {
+        track: usize,
+        block: usize,
+        gain_db: f32,
+    },
+    /// Set per-clip pitch transpose in semitones (`-24.0..=24.0`).
+    SetBlockTranspose {
+        track: usize,
+        block: usize,
+        transpose_semitones: f32,
+    },
+    /// Toggle or set reverse playback on an audio block.
+    SetBlockReverse {
+        track: usize,
+        block: usize,
+        reverse: bool,
+    },
+    /// Set the song tempo directly in beats per minute.
+    SetBpm {
+        bpm: f32,
+    },
+    /// Record a tempo tap to compute song BPM from consecutive taps.
+    TapTempo,
     /// Step back to the song before the last edit.
     Undo,
     /// Step forward to the song the last undo went back from.

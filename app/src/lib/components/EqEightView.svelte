@@ -62,6 +62,8 @@
 	const qSpec = $derived(spec?.params[selectedBand * 4 + 2]);
 
 	let spectrum = $state<number[]>(new Array(SPECTRUM_BINS).fill(0));
+	let peakSpectrum = $state<number[]>(new Array(SPECTRUM_BINS).fill(0));
+	let hover = $state<{ x: number; y: number; freq: number; gain: number } | null>(null);
 	let animId: number | null = null;
 	let latestSpectrum: number[] | null = null;
 	let waitingScope = false;
@@ -103,16 +105,21 @@
 		}
 
 		const next = spectrum.slice();
+		const nextPeak = peakSpectrum.slice();
 		for (let i = 0; i < SPECTRUM_BINS; i++) {
 			if (active && latestSpectrum !== null) {
 				const target = latestSpectrum[i] ?? 0;
 				next[i] += (target - next[i]) * 0.3;
+				nextPeak[i] = Math.max(next[i], nextPeak[i] * 0.985);
 			} else {
 				next[i] *= 0.84;
+				nextPeak[i] *= 0.94;
 				if (next[i] < 0.0005) next[i] = 0;
+				if (nextPeak[i] < 0.0005) nextPeak[i] = 0;
 			}
 		}
 		spectrum = next;
+		peakSpectrum = nextPeak;
 		animId = requestAnimationFrame(animateSpectrum);
 	}
 
@@ -145,6 +152,32 @@
 		d += ` L ${pts[pts.length - 1][0].toFixed(1)} ${HEIGHT} Z`;
 		return d;
 	});
+
+	const peakSpectrumLine = $derived.by(() => {
+		if (peakSpectrum.every((v) => v < 0.002)) return '';
+		let d = '';
+		for (let i = 0; i < SPECTRUM_BINS; i++) {
+			const frac = i / (SPECTRUM_BINS - 1);
+			const f = 30 * Math.pow(18000 / 30, frac);
+			const x = freqToX(f, WIDTH);
+			const amp = Math.min(1.0, peakSpectrum[i]);
+			const y = HEIGHT - amp * (HEIGHT - 10);
+			d += i === 0 ? `M ${x.toFixed(1)} ${y.toFixed(1)}` : ` L ${x.toFixed(1)} ${y.toFixed(1)}`;
+		}
+		return d;
+	});
+
+	function onSvgPointerMove(event: PointerEvent): void {
+		if (!svgElem) return;
+		const rect = svgElem.getBoundingClientRect();
+		const x = Math.max(0, Math.min(WIDTH, ((event.clientX - rect.left) / rect.width) * WIDTH));
+		const y = Math.max(0, Math.min(HEIGHT, ((event.clientY - rect.top) / rect.height) * HEIGHT));
+		hover = { x, y, freq: xToFreq(x, WIDTH), gain: yToGain(y, HEIGHT) };
+	}
+
+	function onSvgPointerLeave(): void {
+		hover = null;
+	}
 
 	function nodePos(band: EqBand): { x: number; y: number } {
 		const x = freqToX(band.freq, WIDTH);
@@ -237,6 +270,52 @@
 		}
 	}
 
+	function onNodeKeyDown(event: KeyboardEvent, b: number): void {
+		const band = bands[b];
+		if (!band) return;
+		if (event.key === 'Enter' || event.key === ' ') {
+			event.preventDefault();
+			event.stopPropagation();
+			selectedBand = b;
+			return;
+		}
+		if (
+			event.key !== 'ArrowLeft' &&
+			event.key !== 'ArrowRight' &&
+			event.key !== 'ArrowUp' &&
+			event.key !== 'ArrowDown'
+		) {
+			return;
+		}
+		event.preventDefault();
+		event.stopPropagation();
+		selectedBand = b;
+		if (!event.repeat) session.dispatch('checkpoint');
+		const bFreqSpec = spec?.params[b * 4];
+		const bGainSpec = spec?.params[b * 4 + 1];
+		if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+			const factor = event.shiftKey ? 1.01 : 1.06;
+			const raw = event.key === 'ArrowRight' ? band.freq * factor : band.freq / factor;
+			const minF = bFreqSpec?.min ?? 20;
+			const maxF = bFreqSpec?.max ?? 20000;
+			const nextFreq = Math.max(minF, Math.min(maxF, Math.round(raw)));
+			session.queueEffectParam(index, at, b * 4, nextFreq);
+			return;
+		}
+		const dir = event.key === 'ArrowUp' ? 1 : -1;
+		if (band.type === 0 || band.type === 4) {
+			const qFactor = event.shiftKey ? 1.02 : 1.08;
+			const nextQ = clampBandQ(dir > 0 ? band.q * qFactor : band.q / qFactor);
+			session.queueEffectParam(index, at, b * 4 + 2, nextQ);
+		} else if (band.type !== 5) {
+			const step = event.shiftKey ? 0.1 : 0.5;
+			const minG = bGainSpec?.min ?? -24;
+			const maxG = bGainSpec?.max ?? 24;
+			const nextGain = Number(Math.max(minG, Math.min(maxG, band.gain + dir * step)).toFixed(1));
+			session.queueEffectParam(index, at, b * 4 + 1, nextGain);
+		}
+	}
+
 	function onBandWheel(event: WheelEvent, b: number): void {
 		if (event.deltaY === 0) return;
 		event.preventDefault();
@@ -297,7 +376,11 @@
 			bind:this={svgElem}
 			viewBox="0 0 {WIDTH} {HEIGHT}"
 			class="display-svg"
+			role="img"
+			aria-label="EQ Eight frequency response and spectrum"
 			onwheel={(e) => onBandWheel(e, selectedBand)}
+			onpointermove={onSvgPointerMove}
+			onpointerleave={onSvgPointerLeave}
 		>
 			<defs>
 				<linearGradient id="curveGradient" x1="0" y1="0" x2="0" y2="1">
@@ -340,6 +423,16 @@
 			{#if spectrumPath}
 				<path d={spectrumPath} fill="url(#spectrumGradient)" />
 			{/if}
+			{#if peakSpectrumLine}
+				<path d={peakSpectrumLine} class="spectrum-peak" />
+			{/if}
+			{#if hover !== null}
+				<line x1={hover.x} y1="0" x2={hover.x} y2={HEIGHT} class="crosshair" />
+				<line x1="0" y1={hover.y} x2={WIDTH} y2={hover.y} class="crosshair" />
+				<text x="6" y="12" class="hover-readout">
+					{formatFreq(hover.freq)} · {hover.gain >= 0 ? '+' : ''}{hover.gain.toFixed(1)} dB
+				</text>
+			{/if}
 
 			{#if curve.area}
 				<path d={curve.area} fill="url(#curveGradient)" />
@@ -360,6 +453,7 @@
 						onpointerdown={(e) => onNodePointerDown(e, b)}
 						ondblclick={(e) => onNodeDoubleClick(e, b)}
 						onwheel={(e) => onBandWheel(e, b)}
+						onkeydown={(e) => onNodeKeyDown(e, b)}
 						role="button"
 						tabindex="0"
 						aria-label="Band {b + 1}"
@@ -523,6 +617,28 @@
 		background: #090909;
 		border: 1px solid var(--border);
 		overflow: hidden;
+	}
+
+	.spectrum-peak {
+		fill: none;
+		stroke: var(--blue);
+		stroke-width: 0.9;
+		opacity: 0.55;
+		pointer-events: none;
+	}
+
+	.crosshair {
+		stroke: var(--ink-faint);
+		stroke-width: 0.6;
+		stroke-dasharray: 2 2;
+		pointer-events: none;
+	}
+
+	.hover-readout {
+		font-size: 9px;
+		font-family: var(--font-mono);
+		fill: var(--ink);
+		pointer-events: none;
 	}
 
 	.display-svg {

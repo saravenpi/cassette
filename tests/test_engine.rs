@@ -10,6 +10,23 @@ use cassette::core::render::{MirroredBlock, MirroredNote, RtCommand};
 use cassette::core::sample::{NO_SLOT, SampleMsg};
 use cassette::models::Song;
 
+fn mirrored(start_beats: f32, end_beats: f32, slot: u32, gain: f32) -> MirroredBlock {
+    MirroredBlock {
+        start_beats,
+        end_beats,
+        slot,
+        gain,
+        offset_seconds: 0.0,
+        rate: 1.0,
+        source_bpm: 0.0,
+        warp_mode: cassette::models::WarpMode::Off,
+        transpose_semitones: 0.0,
+        reverse: false,
+        fade_in_beats: 0.0,
+        fade_out_beats: 0.0,
+    }
+}
+
 #[test]
 fn silent_engine_starts_cleanly() {
     let song = Song::new();
@@ -103,20 +120,7 @@ fn streaming_only_renders_once_a_client_connects() {
 fn block_edits_can_be_pushed_while_running() {
     let song = Song::new();
     let engine = AudioEngine::start_silent(&song).expect("engine should start");
-    let pushed = engine.set_blocks(
-        0,
-        vec![MirroredBlock {
-            start_beats: 0.0,
-            end_beats: 4.0,
-            slot: 0,
-            gain: 1.0,
-            offset_seconds: 0.0,
-            rate: 1.0,
-            source_bpm: 0.0,
-            fade_in_beats: 0.0,
-            fade_out_beats: 0.0,
-        }],
-    );
+    let pushed = engine.set_blocks(0, vec![mirrored(0.0, 4.0, 0, 1.0)]);
     assert!(pushed, "command queue should accept the edit");
     assert!(engine.send(RtCommand::SetTrackCount { count: 4 }));
 }
@@ -168,20 +172,7 @@ fn a_block_under_the_playhead_reaches_the_meter() {
     let mut producer = engine.take_sample_producer().expect("a sample producer");
     let _held = push_sample(&mut producer);
 
-    assert!(engine.set_blocks(
-        0,
-        vec![MirroredBlock {
-            start_beats: 0.01,
-            end_beats: 4.0,
-            slot: 0,
-            gain: 1.0,
-            offset_seconds: 0.0,
-            rate: 1.0,
-            source_bpm: 0.0,
-            fade_in_beats: 0.0,
-            fade_out_beats: 0.0,
-        }],
-    ));
+    assert!(engine.set_blocks(0, vec![mirrored(0.01, 4.0, 0, 1.0)],));
     engine.send(RtCommand::Play);
 
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -214,6 +205,9 @@ fn a_block_later_in_the_song_stays_silent() {
             offset_seconds: 0.0,
             rate: 1.0,
             source_bpm: 0.0,
+            warp_mode: cassette::models::WarpMode::Off,
+            transpose_semitones: 0.0,
+            reverse: false,
             fade_in_beats: 0.0,
             fade_out_beats: 0.0,
         }],
@@ -242,6 +236,9 @@ fn a_mirrored_note_sounds_at_its_start() {
             offset_seconds: 0.0,
             rate: 1.0,
             source_bpm: 0.0,
+            warp_mode: cassette::models::WarpMode::Off,
+            transpose_semitones: 0.0,
+            reverse: false,
             fade_in_beats: 0.0,
             fade_out_beats: 0.0,
         }],
@@ -380,20 +377,7 @@ fn resync_pushes_a_song_with_effects() {
 fn delete_track_preserves_playback_on_surviving_tracks() {
     let song = Song::new();
     let engine = AudioEngine::start_silent(&song).expect("engine should start");
-    assert!(engine.set_blocks(
-        1,
-        vec![MirroredBlock {
-            start_beats: 0.0,
-            end_beats: 16.0,
-            slot: NO_SLOT,
-            gain: 0.0,
-            offset_seconds: 0.0,
-            rate: 1.0,
-            source_bpm: 0.0,
-            fade_in_beats: 0.0,
-            fade_out_beats: 0.0,
-        }],
-    ));
+    assert!(engine.set_blocks(1, vec![mirrored(0.0, 16.0, NO_SLOT, 0.0)],));
     assert!(engine.set_notes(
         1,
         vec![MirroredNote {
@@ -424,20 +408,7 @@ fn delete_track_preserves_playback_on_surviving_tracks() {
 fn reorder_track_preserves_playback_on_moved_track() {
     let song = Song::new();
     let engine = AudioEngine::start_silent(&song).expect("engine should start");
-    assert!(engine.set_blocks(
-        0,
-        vec![MirroredBlock {
-            start_beats: 0.0,
-            end_beats: 16.0,
-            slot: NO_SLOT,
-            gain: 0.0,
-            offset_seconds: 0.0,
-            rate: 1.0,
-            source_bpm: 0.0,
-            fade_in_beats: 0.0,
-            fade_out_beats: 0.0,
-        }],
-    ));
+    assert!(engine.set_blocks(0, vec![mirrored(0.0, 16.0, NO_SLOT, 0.0)],));
     assert!(engine.set_notes(
         0,
         vec![MirroredNote {
@@ -470,20 +441,7 @@ fn master_volume_and_effects_can_be_updated_while_running() {
     let engine = AudioEngine::start_silent(&song).expect("engine should start");
     assert!(engine.set_master_volume(0.6));
     assert!(engine.set_master_effects(&cassette::models::EffectChain::EMPTY));
-    assert!(engine.set_blocks(
-        0,
-        vec![MirroredBlock {
-            start_beats: 0.0,
-            end_beats: 16.0,
-            slot: NO_SLOT,
-            gain: 0.0,
-            offset_seconds: 0.0,
-            rate: 1.0,
-            source_bpm: 0.0,
-            fade_in_beats: 0.0,
-            fade_out_beats: 0.0,
-        }],
-    ));
+    assert!(engine.set_blocks(0, vec![mirrored(0.0, 16.0, NO_SLOT, 0.0)],));
     assert!(engine.set_notes(
         0,
         vec![MirroredNote {

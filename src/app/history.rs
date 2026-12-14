@@ -30,14 +30,16 @@ struct Step {
 /// same target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Gesture {
-    PlaceBlock,
-    ResizeBlock,
-    TrimBlockStart,
-    StretchBlock,
+    PlaceBlock(usize, usize),
+    ResizeBlock(usize, usize),
+    TrimBlockStart(usize, usize),
+    StretchBlock(usize, usize),
     BlockFades(usize, usize),
-    MoveNote(usize),
-    ResizeNote(usize),
-    NoteVelocity(usize),
+    BlockGain(usize, usize),
+    BlockTranspose(usize, usize),
+    MoveNote(usize, usize, usize),
+    ResizeNote(usize, usize, usize),
+    NoteVelocity(usize, usize, usize),
     EditNotes(usize, usize),
     Mix(usize),
     Instrument(usize),
@@ -144,23 +146,43 @@ fn kind(event: &Event, cursor_track: usize, recording: bool) -> Kind {
         | Event::MoveSelectedBlocks { .. }
         | Event::SetInstrumentWaveform { .. }
         | Event::SetInstrumentEnabled { .. }
-        | Event::ConsolidateBlocks { .. } => Kind::Edit,
+        | Event::ConsolidateBlocks { .. }
+        | Event::SetBlockWarpMode { .. }
+        | Event::SetBlockReverse { .. } => Kind::Edit,
         Event::SetEffectParam {
             track,
             index,
             param,
             ..
         } => Kind::Stream(Gesture::EffectParam(*track, *index, *param)),
-        Event::PlaceBlock { .. } => Kind::Stream(Gesture::PlaceBlock),
-        Event::ResizeBlock { .. } => Kind::Stream(Gesture::ResizeBlock),
-        Event::TrimBlockStart { .. } => Kind::Stream(Gesture::TrimBlockStart),
-        Event::StretchBlock { .. } => Kind::Stream(Gesture::StretchBlock),
+        Event::PlaceBlock { track, block, .. } => Kind::Stream(Gesture::PlaceBlock(*track, *block)),
+        Event::ResizeBlock { track, block, .. } => {
+            Kind::Stream(Gesture::ResizeBlock(*track, *block))
+        }
+        Event::TrimBlockStart { track, block, .. } => {
+            Kind::Stream(Gesture::TrimBlockStart(*track, *block))
+        }
+        Event::StretchBlock { track, block, .. } => {
+            Kind::Stream(Gesture::StretchBlock(*track, *block))
+        }
         Event::SetBlockFades { track, block, .. } => {
             Kind::Stream(Gesture::BlockFades(*track, *block))
         }
-        Event::MoveNote { note, .. } => Kind::Stream(Gesture::MoveNote(*note)),
-        Event::ResizeNote { note, .. } => Kind::Stream(Gesture::ResizeNote(*note)),
-        Event::SetNoteVelocity { note, .. } => Kind::Stream(Gesture::NoteVelocity(*note)),
+        Event::SetBlockGain { track, block, .. } => {
+            Kind::Stream(Gesture::BlockGain(*track, *block))
+        }
+        Event::SetBlockTranspose { track, block, .. } => {
+            Kind::Stream(Gesture::BlockTranspose(*track, *block))
+        }
+        Event::MoveNote {
+            track, block, note, ..
+        } => Kind::Stream(Gesture::MoveNote(*track, *block, *note)),
+        Event::ResizeNote {
+            track, block, note, ..
+        } => Kind::Stream(Gesture::ResizeNote(*track, *block, *note)),
+        Event::SetNoteVelocity {
+            track, block, note, ..
+        } => Kind::Stream(Gesture::NoteVelocity(*track, *block, *note)),
         Event::EditNotes { track, block, .. } => Kind::Stream(Gesture::EditNotes(*track, *block)),
         Event::SetTrackMix { track, .. } => Kind::Stream(Gesture::Mix(*track)),
         Event::SetInstrument { track, .. } => Kind::Stream(Gesture::Instrument(*track)),
@@ -171,7 +193,7 @@ fn kind(event: &Event, cursor_track: usize, recording: bool) -> Kind {
         Event::SetMasterVolume { .. } => Kind::Stream(Gesture::MasterVolume),
         Event::VolumeDelta(_) => Kind::Stream(Gesture::Volume(cursor_track)),
         Event::PanDelta(_) => Kind::Stream(Gesture::Pan(cursor_track)),
-        Event::BpmDelta(_) => Kind::Stream(Gesture::Bpm),
+        Event::BpmDelta(_) | Event::SetBpm { .. } | Event::TapTempo => Kind::Stream(Gesture::Bpm),
         _ => Kind::Untracked,
     }
 }
@@ -256,6 +278,7 @@ impl App {
     /// Put a step's song in place, keeping the loop region, and hand back the
     /// song it replaced.
     fn restore(&mut self, step: Step) -> Step {
+        self.end_take();
         let mut song = step.song;
         song.set_loop_region(self.song.loop_region());
         let replaced = Step {
@@ -273,6 +296,10 @@ impl App {
         self.clamp_block();
         if self.song.tracks.len() != replaced.song.tracks.len() {
             self.meters = MeterBank::new(self.song.tracks.len());
+        }
+        let missing = self.missing_samples();
+        for source in missing {
+            let _ = self.load_sample_source(&source);
         }
         self.resync();
         replaced
@@ -410,5 +437,92 @@ mod tests {
             app.submit(Event::Checkpoint);
         }
         assert_eq!(app.history.undo.len(), super::MAX_STEPS);
+    }
+
+    #[test]
+    fn gesture_scoping_separates_different_blocks() {
+        let mut app = headless_app();
+        create(&mut app, 0.0);
+        create(&mut app, 8.0);
+        app.submit(Event::ResizeBlock {
+            track: 0,
+            block: 0,
+            length_beats: 3.0,
+        });
+        app.submit(Event::ResizeBlock {
+            track: 0,
+            block: 1,
+            length_beats: 6.0,
+        });
+        app.submit(Event::Undo);
+        assert_eq!(app.song.tracks[0].blocks[1].length_beats, 4.0);
+        assert_eq!(app.song.tracks[0].blocks[0].length_beats, 3.0);
+    }
+
+    #[test]
+    fn gesture_scoping_separates_different_notes() {
+        let mut app = headless_app();
+        create(&mut app, 0.0);
+        create(&mut app, 8.0);
+        for block in [0, 1] {
+            app.submit(Event::AddNote {
+                track: 0,
+                block,
+                pitch: 60,
+                start_beats: 0.0,
+                length_beats: 1.0,
+                velocity: 100,
+            });
+        }
+        app.submit(Event::MoveNote {
+            track: 0,
+            block: 0,
+            note: 0,
+            pitch: 62,
+            start_beats: 0.5,
+        });
+        app.submit(Event::MoveNote {
+            track: 0,
+            block: 1,
+            note: 0,
+            pitch: 65,
+            start_beats: 0.5,
+        });
+        app.submit(Event::Undo);
+        assert_eq!(app.song.tracks[0].blocks[1].notes[0].pitch, 60);
+        assert_eq!(app.song.tracks[0].blocks[0].notes[0].pitch, 62);
+    }
+
+    #[test]
+    fn undo_reloads_deleted_audio_sample_and_closes_active_take() {
+        let mut app = headless_app();
+        let path =
+            std::env::temp_dir().join(format!("cassette-undo-sample-{}.wav", std::process::id()));
+        let tone = vec![0.25f32; 4_410];
+        crate::core::wav::encode_pcm16(&path, &tone, 1, 44_100).expect("write wav");
+        let source = path.to_string_lossy().into_owned();
+
+        app.submit(Event::ImportSample {
+            track: 2,
+            path: source.clone(),
+            start_beats: 0.0,
+        });
+        assert!(app.samples.contains_key(&source));
+
+        app.submit(Event::DeleteTrack { track: 2 });
+        assert!(!app.samples.contains_key(&source));
+
+        app.submit(Event::SelectTrack { track: 0 });
+        app.submit(Event::SetCountIn { bars: 0 });
+        app.submit(Event::ToggleRecord);
+        assert!(app.recording);
+
+        app.submit(Event::Undo);
+        assert!(!app.recording);
+        assert!(app.take.is_none());
+        assert!(app.samples.contains_key(&source));
+        assert_eq!(app.song.tracks[2].blocks.len(), 1);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

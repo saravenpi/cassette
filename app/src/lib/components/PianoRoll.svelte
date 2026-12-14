@@ -35,11 +35,12 @@
 		KEYS_WIDTH,
 		MIDDLE_C,
 		MIN_NOTE_BEATS,
-		NOTE_GRID,
 		PITCH_COUNT,
 		PITCH_MAX,
 		ROLL_ZOOM_DEFAULT,
 		ROW_PX,
+		VELOCITY_MAX,
+		VELOCITY_MIN,
 		cellAt,
 		clampLength,
 		floorToGrid,
@@ -60,6 +61,8 @@
 
 	const SETTLE_TIMEOUT_MS = 250;
 	const SETTLE_EPSILON = 0.001;
+	const VELOCITY_LANE_HEIGHT = 64;
+	const VELOCITY_HIT_PX = 10;
 	const PITCHES = Array.from({ length: PITCH_COUNT }, (_, row) => PITCH_MAX - row);
 
 	interface ActiveDrag {
@@ -97,14 +100,21 @@
 		sentAt: number;
 	}
 
+	interface VelocityDragState {
+		noteIndex: number;
+	}
+
 	let scroller = $state<HTMLDivElement | null>(null);
+	let velocityScroller = $state<HTMLDivElement | null>(null);
+	let velocityLane = $state<HTMLDivElement | null>(null);
 	let grid = $state<HTMLDivElement | null>(null);
-	let zoom = $state(ROLL_ZOOM_DEFAULT);
+	let zoom = $state(session.rollZoom || ROLL_ZOOM_DEFAULT);
 	let selection = $state<Set<number>>(new Set());
 	let drawMode = $state(false);
 	let drag = $state<ActiveDrag | null>(null);
 	let marquee = $state<MarqueeState | null>(null);
 	let drawDrag = $state<DrawState | null>(null);
+	let velocityDrag = $state<VelocityDragState | null>(null);
 	let pendingVelocities = $state<Map<number, PendingVelocity>>(new Map());
 	let hover = $state<'add' | 'draw' | 'move' | 'resize-start' | 'resize-end'>('add');
 	let auditioning = $state<number | null>(null);
@@ -129,6 +139,13 @@
 	const gridWidth = $derived(Math.max(1, beatsToPx(blockBeats, zoom)));
 	const gridHeight = PITCH_COUNT * ROW_PX;
 	const beats = $derived(Array.from({ length: Math.floor(blockBeats) + 1 }, (_, beat) => beat));
+	const playheadX = $derived.by((): number | null => {
+		const snap = session.snapshot;
+		if (snap === null || block === null) return null;
+		const pos = snap.transportPositionBeats;
+		if (pos < block.startBeats || pos > block.startBeats + block.lengthBeats) return null;
+		return beatsToPx(pos - block.startBeats, zoom);
+	});
 
 	const notes = $derived.by((): NoteView[] => {
 		const base = block?.notes ?? [];
@@ -259,11 +276,97 @@
 		const focusX = anchorX ?? Math.max(0, scroller.clientWidth / 2 - KEYS_WIDTH);
 		zoom = nextZoom;
 		if (focusX > 0) {
-			scroller.scrollLeft = Math.max(
+			const nextScrollLeft = Math.max(
 				0,
 				scroller.scrollLeft + focusX * (nextZoom / oldZoom - 1)
 			);
+			scroller.scrollLeft = nextScrollLeft;
+			if (velocityScroller !== null) velocityScroller.scrollLeft = nextScrollLeft;
 		}
+	}
+
+	function onMainScroll(): void {
+		if (scroller === null || velocityScroller === null) return;
+		if (velocityScroller.scrollLeft !== scroller.scrollLeft) {
+			velocityScroller.scrollLeft = scroller.scrollLeft;
+		}
+	}
+
+	function onVelocityScroll(): void {
+		if (scroller === null || velocityScroller === null) return;
+		if (scroller.scrollLeft !== velocityScroller.scrollLeft) {
+			scroller.scrollLeft = velocityScroller.scrollLeft;
+		}
+	}
+
+	function velocityFromY(y: number, height: number): number {
+		const ratio = 1 - y / Math.max(1, height);
+		return Math.min(VELOCITY_MAX, Math.max(VELOCITY_MIN, Math.round(ratio * VELOCITY_MAX)));
+	}
+
+	function hitVelocityStem(x: number, y: number, height: number): number | null {
+		let bestIndex: number | null = null;
+		let bestDx = Infinity;
+		let bestDy = Infinity;
+		let bestSelected = false;
+		for (let i = 0; i < notes.length; i += 1) {
+			const note = notes[i];
+			const stemX = beatsToPx(note.startBeats, zoom);
+			const dx = Math.abs(stemX - x);
+			if (dx > VELOCITY_HIT_PX) continue;
+			const stemTopY = height * (1 - note.velocity / VELOCITY_MAX);
+			const dy = Math.abs(stemTopY - y);
+			const isSelected = selection.has(i);
+			const closerX = dx + 2 < bestDx;
+			const sameX = Math.abs(dx - bestDx) <= 2;
+			if (
+				bestIndex === null ||
+				closerX ||
+				(sameX && (dy < bestDy || (dy === bestDy && isSelected && !bestSelected)))
+			) {
+				bestIndex = i;
+				bestDx = dx;
+				bestDy = dy;
+				bestSelected = isSelected;
+			}
+		}
+		return bestIndex;
+	}
+
+	function applyVelocityDrag(noteIndex: number, velocity: number): void {
+		if (roll === null) return;
+		const nextPending = new Map(pendingVelocities);
+		nextPending.set(noteIndex, { velocity, sentAt: performance.now() });
+		pendingVelocities = nextPending;
+		session.queueNoteVelocity(noteIndex, velocity);
+	}
+
+	function onVelocityPointerDown(event: PointerEvent): void {
+		if (event.button !== 0 || velocityLane === null || roll === null) return;
+		const rect = velocityLane.getBoundingClientRect();
+		const x = event.clientX - rect.left;
+		const y = event.clientY - rect.top;
+		const hit = hitVelocityStem(x, y, rect.height);
+		if (hit === null) return;
+		event.preventDefault();
+		velocityLane.setPointerCapture(event.pointerId);
+		session.dispatch('checkpoint');
+		if (!selection.has(hit)) {
+			selection = new Set([hit]);
+		}
+		velocityDrag = { noteIndex: hit };
+		applyVelocityDrag(hit, velocityFromY(y, rect.height));
+	}
+
+	function onVelocityPointerMove(event: PointerEvent): void {
+		if (velocityDrag === null || velocityLane === null) return;
+		const rect = velocityLane.getBoundingClientRect();
+		const y = event.clientY - rect.top;
+		applyVelocityDrag(velocityDrag.noteIndex, velocityFromY(y, rect.height));
+	}
+
+	function onVelocityPointerUp(): void {
+		velocityDrag = null;
 	}
 
 	function pointIn(event: MouseEvent): { x: number; y: number } | null {
@@ -292,9 +395,9 @@
 				return;
 			}
 			const cell = cellAt(point.x, point.y, zoom);
-			const snappedStart = floorToGrid(cell.beats);
-			const startBeats = Math.min(snappedStart, Math.max(0, blockBeats - NOTE_GRID));
-			const lengthBeats = clampLength(startBeats, NOTE_GRID, blockBeats);
+			const snappedStart = floorToGrid(cell.beats, activeGrid);
+			const startBeats = Math.min(snappedStart, Math.max(0, blockBeats - activeGrid));
+			const lengthBeats = clampLength(startBeats, activeGrid, blockBeats);
 			grid.setPointerCapture(event.pointerId);
 			drawDrag = { pitch: cell.pitch, startBeats, lengthBeats };
 			return;
@@ -303,7 +406,7 @@
 		if (hit === null) {
 			grid.setPointerCapture(event.pointerId);
 			const cell = cellAt(point.x, point.y, zoom);
-			lastClickBeats = floorToGrid(cell.beats);
+			lastClickBeats = floorToGrid(cell.beats, activeGrid);
 			marquee = {
 				startX: point.x,
 				startY: point.y,
@@ -371,7 +474,7 @@
 
 		if (drawDrag !== null) {
 			const cell = cellAt(point.x, point.y, zoom);
-			const endBeats = snapToGrid(cell.beats, event.altKey);
+			const endBeats = snapToGrid(cell.beats, event.altKey, activeGrid);
 			if (endBeats > drawDrag.startBeats) {
 				drawDrag.lengthBeats = clampLength(
 					drawDrag.startBeats,
@@ -411,7 +514,7 @@
 			const cell = cellAt(point.x, point.y, zoom);
 
 			if (drag.kind === 'move') {
-				const targetStart = snapToGrid(cell.beats - drag.grabOffsetBeats, event.altKey);
+				const targetStart = snapToGrid(cell.beats - drag.grabOffsetBeats, event.altKey, activeGrid);
 				const deltaBeats = targetStart - drag.anchorStartBeats;
 				const deltaPitch = cell.pitch - drag.anchorPitch;
 				const clamped = clampGroupMove(
@@ -442,7 +545,7 @@
 				drag.currentEdits = nextEdits;
 				queueDragEdits(roll.track, roll.block, edits);
 			} else if (drag.kind === 'resize-start') {
-				const targetStart = snapToGrid(cell.beats, event.altKey);
+				const targetStart = snapToGrid(cell.beats, event.altKey, activeGrid);
 				const deltaBeats = targetStart - drag.anchorStartBeats;
 				const clampedDelta = clampGroupResizeLeft(
 					notes,
@@ -469,7 +572,7 @@
 				drag.currentEdits = nextEdits;
 				queueDragEdits(roll.track, roll.block, edits);
 			} else if (drag.kind === 'resize-end') {
-				const targetEnd = snapToGrid(cell.beats, event.altKey);
+				const targetEnd = snapToGrid(cell.beats, event.altKey, activeGrid);
 				const anchorInit = drag.initialNotes.get(drag.anchorIndex);
 				const anchorEnd =
 					anchorInit !== undefined
@@ -563,7 +666,10 @@
 		const hit = hitNote(notes, point.x, point.y, zoom);
 		if (hit !== null) return;
 		const cell = cellAt(point.x, point.y, zoom);
-		const startBeats = Math.min(floorToGrid(cell.beats), Math.max(0, blockBeats - NOTE_GRID));
+		const startBeats = Math.min(
+			floorToGrid(cell.beats, activeGrid),
+			Math.max(0, blockBeats - activeGrid)
+		);
 		const lengthBeats = clampLength(startBeats, DEFAULT_NOTE_BEATS, blockBeats);
 		const index = block.notes.length;
 		const { track: trackIndex, block: blockIndex } = roll;
@@ -631,6 +737,7 @@
 		if (session.renaming) return;
 		if (event.key === ' ' || event.code === 'Space') {
 			event.preventDefault();
+			event.stopPropagation();
 			session.dispatch('togglePlay');
 			return;
 		}
@@ -770,24 +877,17 @@
 			return;
 		}
 
-		if (event.key === 'ArrowUp') {
+		if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
 			event.preventDefault();
 			event.stopPropagation();
 			if (roll !== null && selection.size > 0) {
-				if (!event.repeat) session.dispatch('checkpoint');
-				const edits = arrowTranspose(notes, selection, event.shiftKey ? 12 : 1);
-				session.dispatch({ editNotes: { track: roll.track, block: roll.block, edits } });
-			}
-			return;
-		}
-
-		if (event.key === 'ArrowDown') {
-			event.preventDefault();
-			event.stopPropagation();
-			if (roll !== null && selection.size > 0) {
-				if (!event.repeat) session.dispatch('checkpoint');
-				const edits = arrowTranspose(notes, selection, event.shiftKey ? -12 : -1);
-				session.dispatch({ editNotes: { track: roll.track, block: roll.block, edits } });
+				const delta = (event.key === 'ArrowUp' ? 1 : -1) * (event.shiftKey ? 12 : 1);
+				const edits = arrowTranspose(notes, selection, delta);
+				const changed = edits.some((edit) => notes[edit.note]?.pitch !== edit.pitch);
+				if (changed) {
+					if (!event.repeat) session.dispatch('checkpoint');
+					session.dispatch({ editNotes: { track: roll.track, block: roll.block, edits } });
+				}
 			}
 			return;
 		}
@@ -910,7 +1010,7 @@
 		</button>
 	</header>
 
-	<div class="scroller" bind:this={scroller}>
+	<div class="scroller" bind:this={scroller} onscroll={onMainScroll}>
 		<div class="canvas" style="width: {KEYS_WIDTH + gridWidth}px; height: {gridHeight}px">
 			<div class="keys" role="group" aria-label="Audition keys" style="width: {KEYS_WIDTH}px">
 				{#each PITCHES as pitch (pitch)}
@@ -941,7 +1041,7 @@
 				aria-rowcount={PITCH_COUNT}
 				aria-label="Notes of {block?.name ?? 'the block'}:
 					drag empty grid to marquee select, double-click to add,
-					drag note to move, drag edges to resize, wheel for velocity,
+					drag note to move, drag edges to resize, Alt+wheel or drag velocity lane,
 					Delete to remove, B to toggle draw mode"
 				tabindex="0"
 				bind:this={grid}
@@ -1028,6 +1128,73 @@
 					<div
 						class="marquee-box"
 						style="left: {left}px; top: {top}px; width: {width}px; height: {height}px;"
+						aria-hidden="true"
+					></div>
+				{/if}
+
+				{#if playheadX !== null}
+					<div
+						class="roll-playhead"
+						style="transform: translate3d({playheadX}px, 0, 0)"
+						aria-hidden="true"
+					></div>
+				{/if}
+			</div>
+		</div>
+	</div>
+
+	<div class="velocity-row">
+		<div class="velocity-gutter" style="width: {KEYS_WIDTH}px">VEL</div>
+		<div
+			class="velocity-scroller"
+			bind:this={velocityScroller}
+			onscroll={onVelocityScroll}
+		>
+			<div
+				class="velocity-lane"
+				role="group"
+				aria-label="Note velocities: click or drag bars vertically to adjust velocity"
+				bind:this={velocityLane}
+				style="width: {gridWidth}px; height: {VELOCITY_LANE_HEIGHT}px"
+				onpointerdown={onVelocityPointerDown}
+				onpointermove={onVelocityPointerMove}
+				onpointerup={onVelocityPointerUp}
+				onpointercancel={onVelocityPointerUp}
+			>
+				<svg
+					class="velocity-grid"
+					width={gridWidth}
+					height={VELOCITY_LANE_HEIGHT}
+					aria-hidden="true"
+				>
+					{#each beats as beat (beat)}
+						<line
+							class:bar={beat % beatsPerBar === 0}
+							x1={beatsToPx(beat, zoom) + 0.5}
+							x2={beatsToPx(beat, zoom) + 0.5}
+							y1="0"
+							y2={VELOCITY_LANE_HEIGHT}
+						/>
+					{/each}
+				</svg>
+
+				{#each notes as note, index (index)}
+					{@const heightPct = (note.velocity / VELOCITY_MAX) * 100}
+					<div
+						class="vel-stem"
+						class:selected={selection.has(index)}
+						class:active={velocityDrag?.noteIndex === index}
+						style="left: {beatsToPx(note.startBeats, zoom)}px; height: {heightPct}%"
+						aria-hidden="true"
+					>
+						<span class="vel-head"></span>
+					</div>
+				{/each}
+
+				{#if playheadX !== null}
+					<div
+						class="roll-playhead"
+						style="transform: translate3d({playheadX}px, 0, 0)"
 						aria-hidden="true"
 					></div>
 				{/if}
@@ -1249,5 +1416,102 @@
 		border: 1px solid var(--note-color, var(--green));
 		pointer-events: none;
 		z-index: 3;
+	}
+
+	.roll-playhead {
+		position: absolute;
+		top: 0;
+		bottom: 0;
+		left: 0;
+		width: 1px;
+		background: var(--olive);
+		pointer-events: none;
+		z-index: 4;
+		will-change: transform;
+	}
+
+	.velocity-row {
+		flex: none;
+		display: flex;
+		border-top: 1px solid var(--border);
+		background: var(--surface);
+	}
+
+	.velocity-gutter {
+		flex: none;
+		display: flex;
+		align-items: center;
+		justify-content: flex-end;
+		padding-right: 6px;
+		font-size: 9px;
+		letter-spacing: 0.12em;
+		color: var(--text-subtle);
+		background: var(--surface);
+		border-right: 1px solid var(--border);
+		user-select: none;
+	}
+
+	.velocity-scroller {
+		flex: 1;
+		min-width: 0;
+		overflow-x: auto;
+		overflow-y: hidden;
+		scrollbar-width: none;
+		background: var(--bg);
+	}
+
+	.velocity-scroller::-webkit-scrollbar {
+		display: none;
+	}
+
+	.velocity-lane {
+		position: relative;
+		flex: none;
+		cursor: ns-resize;
+		user-select: none;
+		touch-action: none;
+	}
+
+	.velocity-grid {
+		position: absolute;
+		inset: 0;
+		pointer-events: none;
+	}
+
+	.velocity-grid line {
+		stroke: var(--grid-minor);
+		stroke-width: 1;
+	}
+
+	.velocity-grid line.bar {
+		stroke: var(--grid-major);
+	}
+
+	.vel-stem {
+		position: absolute;
+		bottom: 0;
+		width: 2px;
+		background: color-mix(in srgb, var(--note-color, var(--green)) 70%, transparent);
+		pointer-events: none;
+	}
+
+	.vel-stem.selected,
+	.vel-stem.active {
+		background: var(--note-color, var(--green));
+		z-index: 2;
+	}
+
+	.vel-head {
+		position: absolute;
+		top: -3px;
+		left: -2px;
+		width: 6px;
+		height: 6px;
+		background: var(--note-color, var(--green));
+	}
+
+	.vel-stem.selected .vel-head,
+	.vel-stem.active .vel-head {
+		background: var(--text);
 	}
 </style>

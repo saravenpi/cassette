@@ -245,10 +245,22 @@ fn sample_wav_of(path: &str) -> Result<Vec<u8>, String> {
     Ok(wav)
 }
 
-/// Write recorded audio bytes to a WAV file in the temporary directory.
-#[tauri::command]
-fn save_recorded_sample(name: String, bytes: Vec<u8>) -> Result<String, String> {
-    let dir = std::env::temp_dir().join("cassette_recordings");
+fn recordings_dir_from(samples_dir: Option<&str>, home: &str) -> PathBuf {
+    if let Some(dir) = samples_dir.filter(|dir| !dir.is_empty()) {
+        return Path::new(dir).join("Recordings");
+    }
+    Path::new(home).join("Music").join("Cassette Recordings")
+}
+
+fn recordings_dir() -> PathBuf {
+    recordings_dir_from(
+        std::env::var("CASSETTE_SAMPLES_DIR").ok().as_deref(),
+        &home_dir(),
+    )
+}
+
+fn write_recorded_sample(name: String, bytes: Vec<u8>) -> Result<String, String> {
+    let dir = recordings_dir();
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("cassette: failed to create recording directory: {error}"))?;
     let path = dir.join(name);
@@ -256,6 +268,12 @@ fn save_recorded_sample(name: String, bytes: Vec<u8>) -> Result<String, String> 
         .map_err(|error| format!("cassette: failed to save recording: {error}"))?;
     let canonical = path.canonicalize().unwrap_or(path);
     Ok(canonical.to_string_lossy().into_owned())
+}
+
+/// Write recorded audio bytes to a WAV file in the recordings directory.
+#[tauri::command]
+fn save_recorded_sample(name: String, bytes: Vec<u8>) -> Result<String, String> {
+    write_recorded_sample(name, bytes)
 }
 
 /// List available audio output and input devices on the host.
@@ -282,23 +300,11 @@ fn start_audio_recording(
     Ok(())
 }
 
-/// Stop native audio input recording, write the captured WAV, and return its path.
-#[tauri::command]
-fn stop_audio_recording(
+fn encode_and_save_recording(
     name: String,
-    recorder: State<'_, RecorderState>,
+    samples: Vec<f32>,
+    sample_rate: u32,
 ) -> Result<String, String> {
-    let active = {
-        let mut slot = recorder
-            .lock()
-            .map_err(|error| format!("cassette: {error}"))?;
-        slot.take()
-            .ok_or_else(|| "cassette: no active audio recording".to_string())?
-    };
-    let (samples, sample_rate) = active.stop();
-    if samples.is_empty() {
-        return Err("cassette: recorded audio is empty".into());
-    }
     let rate = sample_rate.max(1);
     let data_len = (samples.len() * 2) as u32;
     let mut wav = Vec::with_capacity(44 + data_len as usize);
@@ -318,7 +324,31 @@ fn stop_audio_recording(
         let pcm = (sample.clamp(-1.0, 1.0) * 32_767.0) as i16;
         wav.extend_from_slice(&pcm.to_le_bytes());
     }
-    save_recorded_sample(name, wav)
+    write_recorded_sample(name, wav)
+}
+
+/// Stop native audio input recording, write the captured WAV, and return its path.
+#[tauri::command]
+async fn stop_audio_recording(
+    name: String,
+    recorder: State<'_, RecorderState>,
+) -> Result<String, String> {
+    let active = {
+        let mut slot = recorder
+            .lock()
+            .map_err(|error| format!("cassette: {error}"))?;
+        slot.take()
+            .ok_or_else(|| "cassette: no active audio recording".to_string())?
+    };
+    let (samples, sample_rate) = active.stop();
+    if samples.is_empty() {
+        return Err("cassette: recorded audio is empty".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        encode_and_save_recording(name, samples, sample_rate)
+    })
+    .await
+    .map_err(|error| format!("cassette: {error}"))?
 }
 
 /// Compute frequency spectrum and time slices for an audio file.
@@ -402,7 +432,7 @@ fn describe(entry: &std::fs::DirEntry) -> SampleEntry {
     } else if path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        .is_some_and(|e| e.eq_ignore_ascii_case("json") || e.eq_ignore_ascii_case("cassette"))
     {
         SampleKind::Project
     } else if is_audio(&path) {
@@ -748,5 +778,46 @@ mod tests {
             .map(|value| value.as_str().unwrap_or_default().to_string())
             .collect();
         assert_eq!(names, ["dir", "wav", "audio", "project", "other"]);
+    }
+
+    #[test]
+    fn recordings_dir_prefers_samples_env_and_falls_back_to_music() {
+        assert_eq!(
+            recordings_dir_from(Some("/samples/root"), "/home/user"),
+            PathBuf::from("/samples/root/Recordings")
+        );
+        assert_eq!(
+            recordings_dir_from(Some(""), "/home/user"),
+            PathBuf::from("/home/user/Music/Cassette Recordings")
+        );
+        assert_eq!(
+            recordings_dir_from(None, "/home/user"),
+            PathBuf::from("/home/user/Music/Cassette Recordings")
+        );
+    }
+
+    #[test]
+    fn project_extensions_include_cassette_and_json() {
+        let dir = std::env::temp_dir().join("cassette-describe-project-kinds");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("song.cassette"), b"{}").expect("cassette");
+        std::fs::write(dir.join("legacy.JSON"), b"{}").expect("json");
+        let entries: Vec<SampleEntry> = std::fs::read_dir(&dir)
+            .expect("listing")
+            .filter_map(Result::ok)
+            .map(|e| describe(&e))
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        let cassette_entry = entries
+            .iter()
+            .find(|e| e.name == "song.cassette")
+            .expect("cassette entry");
+        let json_entry = entries
+            .iter()
+            .find(|e| e.name == "legacy.JSON")
+            .expect("json entry");
+        assert_eq!(cassette_entry.kind, SampleKind::Project);
+        assert_eq!(json_entry.kind, SampleKind::Project);
     }
 }

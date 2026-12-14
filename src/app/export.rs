@@ -119,8 +119,10 @@ impl App {
         } else {
             16.0
         };
-        let total_beats = active_beats + 2.0;
-        let wanted = total_beats * (60.0 / self.song.bpm());
+        let bpm = self.song.bpm();
+        let tail_beats = (2.0 * bpm / 60.0).max(2.0);
+        let total_beats = active_beats + tail_beats;
+        let wanted = total_beats * (60.0 / bpm);
         let seconds = wanted.min(MAX_EXPORT_SECONDS);
         let total_frames = (seconds * sample_rate as f32) as usize;
 
@@ -144,12 +146,19 @@ impl App {
                 });
             }
         }
-        core.apply(RtCommand::SetMasterVolume {
-            volume: self.song.master_volume,
-        });
-        core.apply(RtCommand::SetMasterEffects {
-            chain: EffectChain::from_effects(&self.song.master_effects),
-        });
+        if solo_track.is_some() {
+            core.apply(RtCommand::SetMasterVolume { volume: 1.0 });
+            core.apply(RtCommand::SetMasterEffects {
+                chain: EffectChain::EMPTY,
+            });
+        } else {
+            core.apply(RtCommand::SetMasterVolume {
+                volume: self.song.master_volume,
+            });
+            core.apply(RtCommand::SetMasterEffects {
+                chain: EffectChain::from_effects(&self.song.master_effects),
+            });
+        }
 
         core.apply(RtCommand::SetLooping { looping: false });
         core.apply(RtCommand::Seek { beats: 0.0 });
@@ -354,6 +363,7 @@ impl App {
         self.cursor = Cursor::default();
         self.send(RtCommand::AllNotesOff);
         self.send(RtCommand::Stop);
+        self.engine.reset_effect_chains();
         if let Some(producer) = self.producer.as_mut() {
             for &slot in self.samples.values() {
                 let _ = producer.push(SampleMsg::Free { slot });
@@ -1164,6 +1174,30 @@ mod tests {
         assert_eq!(
             app.song.tracks[0].blocks[1].source,
             alt_snare.to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn stems_bypass_master_volume_and_fast_tempo_keeps_two_second_tail() {
+        let mut app = headless_app();
+        app.song.set_bpm(240.0);
+        app.submit(crate::events::Event::CreateBlock {
+            track: 0,
+            start_beats: 0.0,
+            length_beats: 1.0,
+        });
+        add_note(&mut app, 0.0);
+        app.submit(crate::events::Event::SetMasterVolume { volume: 0.0 });
+        let dir = TempDir::new();
+        app.export_stems(Some(dir.0.to_string_lossy().into_owned()));
+        let stem = wav::decode(&dir.file("Midi_1.wav"), usize::MAX).expect("decode stem");
+        let peak = stem.frames.iter().fold(0.0f32, |p, v| p.max(v.abs()));
+        assert!(peak > 0.01, "stem must bypass master volume: {peak}");
+        let expected_min_seconds = 1.0 * (60.0 / 240.0) + 2.0;
+        let actual_seconds = stem.frames.len() as f32 / EXPORT_SAMPLE_RATE as f32;
+        assert!(
+            actual_seconds + 0.01 >= expected_min_seconds,
+            "expected at least {expected_min_seconds}s, got {actual_seconds}s"
         );
     }
 }

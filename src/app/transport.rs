@@ -38,11 +38,12 @@ pub(crate) struct Take {
 }
 
 impl App {
-    /// Start playing, or stop if already playing.
+    /// Start playing, or stop if already playing or counting in.
     pub(crate) fn toggle_play(&mut self) {
-        if self.engine.is_playing() {
+        if self.engine.is_playing() || self.counting_in() {
             self.stop();
         } else {
+            self.engine.shared().playing.store(true, Ordering::Relaxed);
             self.send(RtCommand::Seek {
                 beats: self.marker_beats,
             });
@@ -54,6 +55,10 @@ impl App {
     /// Move the playhead and the marker that play starts from and stop returns to.
     pub(crate) fn seek(&mut self, beats: f32) {
         self.marker_beats = beats.max(0.0);
+        self.engine
+            .shared()
+            .count_in_frames
+            .store(0, Ordering::Relaxed);
         self.send(RtCommand::Seek {
             beats: self.marker_beats,
         });
@@ -63,9 +68,14 @@ impl App {
     /// Stop and return to the marker. Stopping while stopped returns to the top.
     pub(crate) fn stop(&mut self) {
         self.end_take();
-        if !self.engine.is_playing() {
+        if !self.engine.is_playing() && !self.counting_in() {
             self.marker_beats = 0.0;
         }
+        self.engine.shared().playing.store(false, Ordering::Relaxed);
+        self.engine
+            .shared()
+            .count_in_frames
+            .store(0, Ordering::Relaxed);
         self.send(RtCommand::Stop);
         self.send(RtCommand::Seek {
             beats: self.marker_beats,
@@ -73,25 +83,47 @@ impl App {
         self.status = "stopped".into();
     }
 
+    fn start_count_in(&mut self) -> String {
+        let beats = (f32::from(self.count_in_bars) * BEATS_PER_BAR) as u16;
+        let frames = (f64::from(beats) * self.frames_per_beat()).round() as u64;
+        self.engine
+            .shared()
+            .count_in_frames
+            .store(frames.max(1), Ordering::Relaxed);
+        self.send(RtCommand::Seek {
+            beats: self.marker_beats,
+        });
+        self.send(RtCommand::PlayAfterCountIn { beats });
+        format!(
+            "counting in {} bar(s), then recording into track {}",
+            self.count_in_bars,
+            self.cursor.track + 1
+        )
+    }
+
     /// Arm or disarm MIDI recording. Arming while stopped starts the transport
     /// from the marker, after the count-in when one is set.
     pub(crate) fn toggle_record(&mut self) {
         if self.recording {
             self.end_take();
+            if self.counting_in() {
+                self.engine
+                    .shared()
+                    .count_in_frames
+                    .store(0, Ordering::Relaxed);
+                self.send(RtCommand::Stop);
+                self.send(RtCommand::Seek {
+                    beats: self.marker_beats,
+                });
+            }
             self.status = "recording off".into();
             return;
         }
         self.recording = true;
         let mut status = format!("recording into track {}", self.cursor.track + 1);
-        if !self.engine.is_playing() {
+        if !self.engine.is_playing() && !self.counting_in() {
             if self.count_in_bars > 0 {
-                self.send(RtCommand::Seek {
-                    beats: self.marker_beats,
-                });
-                self.send(RtCommand::PlayAfterCountIn {
-                    beats: (f32::from(self.count_in_bars) * BEATS_PER_BAR) as u16,
-                });
-                status = format!("counting in {} bar(s), then {status}", self.count_in_bars);
+                status = self.start_count_in();
             } else {
                 self.toggle_play();
             }
@@ -255,6 +287,10 @@ impl App {
     /// Enable or disable looping.
     pub(crate) fn toggle_loop(&mut self) {
         let looping = !self.engine.shared().looping.load(Ordering::Relaxed);
+        self.engine
+            .shared()
+            .looping
+            .store(looping, Ordering::Relaxed);
         self.send(RtCommand::SetLooping { looping });
         self.status = format!("looping {}", if looping { "on" } else { "off" });
     }
@@ -273,13 +309,65 @@ impl App {
         };
     }
 
-    /// Change the tempo.
+    /// Change the tempo by a relative delta.
     pub(crate) fn nudge_bpm(&mut self, delta: f32) {
-        self.song.set_bpm(self.song.bpm() + delta);
-        self.send(RtCommand::SetBpm {
-            bpm: self.song.bpm(),
-        });
-        self.status = format!("bpm {:.0}", self.song.bpm());
+        self.set_bpm(self.song.bpm() + delta);
+    }
+
+    fn rescale_unwarped_blocks(&mut self, ratio: f32) {
+        let mut changed = Vec::new();
+        for (ti, track) in self.song.tracks.iter_mut().enumerate() {
+            let mut touched = false;
+            for block in &mut track.blocks {
+                if block.kind == crate::models::TrackKind::Audio && !block.is_warped() {
+                    block.set_length(block.length_beats * ratio);
+                    touched = true;
+                }
+            }
+            if touched {
+                changed.push(ti);
+            }
+        }
+        for ti in changed {
+            self.push_mirror(ti);
+        }
+    }
+
+    /// Set the tempo directly in beats per minute.
+    pub(crate) fn set_bpm(&mut self, bpm: f32) {
+        if !bpm.is_finite() {
+            return;
+        }
+        let old_bpm = self.song.bpm();
+        self.song.set_bpm(bpm);
+        let new_bpm = self.song.bpm();
+        if (new_bpm - old_bpm).abs() > f32::EPSILON && old_bpm > 0.0 {
+            self.rescale_unwarped_blocks(new_bpm / old_bpm);
+        }
+        self.send(RtCommand::SetBpm { bpm: new_bpm });
+        self.status = format!("bpm {:.1}", new_bpm);
+    }
+
+    /// Record a tempo tap and update song BPM from recent tap intervals.
+    pub(crate) fn tap_tempo(&mut self) {
+        let now = std::time::Instant::now();
+        if let Some(&last) = self.tap_times.last()
+            && now.duration_since(last).as_secs_f64() > 2.5
+        {
+            self.tap_times.clear();
+        }
+        self.tap_times.push(now);
+        if self.tap_times.len() > 8 {
+            self.tap_times.remove(0);
+        }
+        if self.tap_times.len() >= 2 {
+            let span = now.duration_since(self.tap_times[0]).as_secs_f64();
+            let intervals = (self.tap_times.len() - 1) as f64;
+            if span > 0.0 {
+                let bpm = (60.0 * intervals / span).round() as f32;
+                self.set_bpm(bpm);
+            }
+        }
     }
 
     /// Transpose the play keyboard.

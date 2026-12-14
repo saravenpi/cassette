@@ -71,7 +71,6 @@
 		if (event.button !== 0 || disabled) return;
 		if (event.detail === 2) {
 			event.preventDefault();
-			onDoubleClick();
 			return;
 		}
 		const element = event.currentTarget;
@@ -156,7 +155,6 @@
 		onpointercancel={onPointerUp}
 		onwheel={onWheel}
 		onkeydown={onKeyDown}
-		ondblclick={onDoubleClick}
 	>
 		<svg width={SIZE} height={SIZE} viewBox="0 0 {SIZE} {SIZE}" aria-hidden="true">
 			<path class="track" d={track} />

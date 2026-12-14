@@ -45,6 +45,7 @@ export class SettingsStore {
 	autoUpdate = $state(loadAutoUpdate());
 	outputDevice = $state(loadString(STORAGE_KEY_OUTPUT_DEVICE, 'default'));
 	inputDevice = $state(loadString(STORAGE_KEY_INPUT_DEVICE, 'default'));
+	private syncedOutputDevice = false;
 
 	get open(): boolean {
 		return this.isOpen;
@@ -80,8 +81,17 @@ export class SettingsStore {
 
 	setOutputDevice = (device: string): void => {
 		this.outputDevice = device;
+		this.syncedOutputDevice = true;
 		saveString(STORAGE_KEY_OUTPUT_DEVICE, device);
 		sendNow({ setOutputDevice: { device: device === 'default' ? null : device } });
+	};
+
+	syncOutputDevice = (): void => {
+		if (this.syncedOutputDevice) return;
+		this.syncedOutputDevice = true;
+		if (this.outputDevice && this.outputDevice !== 'default') {
+			sendNow({ setOutputDevice: { device: this.outputDevice } });
+		}
 	};
 
 	setInputDevice = (device: string): void => {

@@ -8,6 +8,7 @@
 
 	import Icon, { addCollection } from '@iconify/svelte';
 	import pixelarticons from '@iconify-json/pixelarticons/icons.json';
+	import { pickFolder } from '$lib/api';
 	import { formatCountIn, formatPosition } from '$lib/geometry';
 	import { metronomeMenu, type MenuEntry } from '$lib/menu';
 	import { menu } from '$lib/menu.svelte';
@@ -39,29 +40,134 @@
 	);
 	const countIn = $derived(formatCountIn(snapshot?.countInBeatsLeft ?? 0));
 	const isMac = typeof navigator !== 'undefined' && /Macintosh|Mac OS X/.test(navigator.userAgent);
+	const modKey = isMac ? 'Cmd' : 'Ctrl';
 	const exportProgress = $derived(session.snapshot?.exportProgress ?? session.exportProgress);
 	const exportPercent = $derived(formatExportPercent(exportProgress));
 
-	function openMetronomeMenu(event: MouseEvent): void {
-		const button = event.currentTarget;
-		if (!(button instanceof HTMLElement)) return;
-		const rect = button.getBoundingClientRect();
-		const entries = metronomeMenu(session, snapshot?.countInBars ?? 0, snapshot?.recordQuantizeBeats ?? 0);
-		menu.open(rect.left, rect.bottom + 2, entries, button);
+	let editingBpm = $state(false);
+	let bpmDraft = $state('');
+	let bpmInput = $state<HTMLInputElement | null>(null);
+	let draggingBpm = $state(false);
+	let localBpm = $state<number | null>(null);
+	let bpmAnchor = { y: 0, value: 120 };
+
+	const shownBpm = $derived(Math.round(localBpm ?? bpm));
+
+	$effect(() => {
+		if (editingBpm && bpmInput) {
+			bpmInput.focus();
+			bpmInput.select();
+		}
+	});
+
+	function commitBpmEdit(): void {
+		if (!editingBpm) return;
+		const parsed = Number(bpmDraft.trim());
+		editingBpm = false;
+		if (!Number.isFinite(parsed)) return;
+		const clamped = Math.max(20, Math.min(400, Math.round(parsed)));
+		session.dispatch('checkpoint');
+		session.dispatch({ setBpm: { bpm: clamped } });
 	}
 
-	function openSaveMenu(event: MouseEvent): void {
+	function onBpmInputKeyDown(event: KeyboardEvent): void {
+		event.stopPropagation();
+		if (event.key === 'Enter') {
+			event.preventDefault();
+			commitBpmEdit();
+		} else if (event.key === 'Escape') {
+			event.preventDefault();
+			editingBpm = false;
+		}
+	}
+
+	function onBpmPointerDown(event: PointerEvent): void {
+		if (event.button !== 0 || editingBpm) return;
+		if (event.detail === 2) {
+			event.preventDefault();
+			editingBpm = true;
+			bpmDraft = String(Math.round(snapshot?.bpm ?? 120));
+			return;
+		}
+		const target = event.currentTarget;
+		if (!(target instanceof HTMLElement)) return;
+		event.preventDefault();
+		target.setPointerCapture(event.pointerId);
+		session.dispatch('checkpoint');
+		draggingBpm = true;
+		const current = snapshot?.bpm ?? 120;
+		bpmAnchor = { y: event.clientY, value: current };
+		localBpm = current;
+	}
+
+	function onBpmPointerMove(event: PointerEvent): void {
+		if (!draggingBpm) return;
+		const sensitivity = event.shiftKey ? 0.1 : 0.5;
+		const next = Math.max(
+			20,
+			Math.min(400, Math.round(bpmAnchor.value + (bpmAnchor.y - event.clientY) * sensitivity))
+		);
+		if (next !== localBpm) {
+			localBpm = next;
+			session.dispatch({ setBpm: { bpm: next } });
+		}
+	}
+
+	const onBpmPointerUp = (): void => {
+		if (!draggingBpm) return;
+		draggingBpm = false;
+		localBpm = null;
+	};
+
+	const onBpmKeyDown = (event: KeyboardEvent): void => {
+		if (event.key === 'Enter' || event.key === ' ') {
+			event.preventDefault();
+			editingBpm = true;
+			bpmDraft = String(Math.round(snapshot?.bpm ?? 120));
+			return;
+		}
+		const step = event.shiftKey ? 5 : 1;
+		if (event.key === 'ArrowUp' || event.key === 'ArrowRight') {
+			event.preventDefault();
+			event.stopPropagation();
+			if (!event.repeat) session.dispatch('checkpoint');
+			session.dispatch({ setBpm: { bpm: Math.min(400, Math.round(bpm + step)) } });
+		} else if (event.key === 'ArrowDown' || event.key === 'ArrowLeft') {
+			event.preventDefault();
+			event.stopPropagation();
+			if (!event.repeat) session.dispatch('checkpoint');
+			session.dispatch({ setBpm: { bpm: Math.max(20, Math.round(bpm - step)) } });
+		}
+	};
+
+	function openMenu(kind: 'export' | 'metronome' | 'save', event: MouseEvent): void {
 		const button = event.currentTarget;
 		if (!(button instanceof HTMLElement)) return;
 		const rect = button.getBoundingClientRect();
-		const entries: MenuEntry[] = [
-			{
-				kind: 'item',
-				label: 'Save As…',
-				shortcut: 'Ctrl+Shift+S',
-				run: () => session.saveProjectAs()
-			}
-		];
+		const runStems = (): void => {
+			void pickFolder()
+				.then((dir) => {
+					if (dir !== null) session.dispatch({ exportStems: { dir } });
+				})
+				.catch(() => session.dispatch({ exportStems: { dir: null } }));
+		};
+		const entries: MenuEntry[] =
+			kind === 'metronome'
+				? metronomeMenu(session, snapshot?.countInBars ?? 0, snapshot?.recordQuantizeBeats ?? 0)
+				: kind === 'export'
+					? [
+							{ kind: 'item', label: 'Export Audio (WAV)…', run: () => void session.exportAudio() },
+							{ kind: 'item', label: 'Export Stems…', run: runStems }
+						]
+					: [
+							{
+								kind: 'item',
+								label: 'Save As…',
+								shortcut: `${modKey}+Shift+S`,
+								run: () => session.saveProjectAs()
+							},
+							{ kind: 'item', label: 'Export Stems…', run: runStems }
+						];
 		menu.open(rect.left, rect.bottom + 2, entries, button);
 	}
 </script>
@@ -76,7 +182,7 @@
 				class="icon-btn"
 				class:loading={session.saving}
 				aria-label="Save"
-				title="Save project (Ctrl+S)"
+				title="Save project ({modKey}+S)"
 				disabled={session.saving}
 				onclick={() => session.saveProject()}
 			>
@@ -92,33 +198,45 @@
 				aria-haspopup="menu"
 				title="Save options"
 				disabled={session.saving}
-				onclick={openSaveMenu}
+				onclick={(e) => openMenu('save', e)}
+			>
+				&#9662;
+			</button>
+		</div>
+		<div class="save-pair">
+			<button
+				class="export-btn icon-btn"
+				class:loading={session.exporting}
+				aria-label="Export"
+				title="Export audio"
+				disabled={session.exporting}
+				onclick={() => session.exportAudio()}
+			>
+				{#if session.exporting}
+					<span class="spinner" aria-hidden="true"></span>
+					{#if exportPercent !== null}{exportPercent}%{/if}
+				{:else}
+					<Icon icon="pixelarticons:upload-sharp" width="16" height="16" />
+				{/if}
+				{#if session.exporting && exportPercent !== null}
+					<span class="progress-bar" style="width: {exportPercent}%"></span>
+				{/if}
+			</button>
+			<button
+				class="step"
+				aria-label="Export options"
+				aria-haspopup="menu"
+				title="Export options"
+				disabled={session.exporting}
+				onclick={(e) => openMenu('export', e)}
 			>
 				&#9662;
 			</button>
 		</div>
 		<button
-			class="export-btn icon-btn"
-			class:loading={session.exporting}
-			aria-label="Export"
-			title="Export audio"
-			disabled={session.exporting}
-			onclick={() => session.exportAudio()}
-		>
-			{#if session.exporting}
-				<span class="spinner" aria-hidden="true"></span>
-				{#if exportPercent !== null}{exportPercent}%{/if}
-			{:else}
-				<Icon icon="pixelarticons:upload-sharp" width="16" height="16" />
-			{/if}
-			{#if session.exporting && exportPercent !== null}
-				<span class="progress-bar" style="width: {exportPercent}%"></span>
-			{/if}
-		</button>
-		<button
 			class="icon-btn"
 			aria-label="Open"
-			title="Open project (Ctrl+O)"
+			title="Open project ({modKey}+O)"
 			onclick={() => session.loadProjectFromDialog()}
 		>
 			<Icon icon="pixelarticons:folder-sharp" width="16" height="16" />
@@ -182,7 +300,7 @@
 			aria-label="Count-in and record quantize"
 			aria-haspopup="menu"
 			title="Count-in and record quantize"
-			onclick={openMetronomeMenu}
+			onclick={(e) => openMenu('metronome', e)}
 		>
 			&#9662;
 		</button>
@@ -192,9 +310,50 @@
 		<button class="step" aria-label="Slower" onclick={() => session.dispatch({ bpmDelta: -1 })}>
 			&minus;
 		</button>
-		<span class="readout">{bpm}<small>bpm</small></span>
+		{#if editingBpm}
+			<input
+				bind:this={bpmInput}
+				type="number"
+				class="bpm-input"
+				aria-label="Tempo in BPM"
+				min="20"
+				max="300"
+				step="1"
+				bind:value={bpmDraft}
+				onblur={commitBpmEdit}
+				onkeydown={onBpmInputKeyDown}
+			/>
+		{:else}
+			<span
+				class="readout bpm-scrub"
+				class:dragging={draggingBpm}
+				role="slider"
+				tabindex="0"
+				aria-label="Tempo in BPM"
+				aria-valuemin={20}
+				aria-valuemax={300}
+				aria-valuenow={shownBpm}
+				title="Drag vertically to change BPM, double-click to type"
+				onpointerdown={onBpmPointerDown}
+				onpointermove={onBpmPointerMove}
+				onpointerup={onBpmPointerUp}
+				onpointercancel={onBpmPointerUp}
+				onkeydown={onBpmKeyDown}
+			>
+				{shownBpm}<small>bpm</small>
+			</span>
+		{/if}
 		<button class="step" aria-label="Faster" onclick={() => session.dispatch({ bpmDelta: 1 })}>
 			+
+		</button>
+		<button
+			type="button"
+			class="tap-btn"
+			aria-label="Tap tempo"
+			title="Tap tempo"
+			onclick={() => session.dispatch('tapTempo')}
+		>
+			Tap
 		</button>
 	</div>
 
@@ -202,7 +361,7 @@
 		<button
 			class="icon-btn"
 			aria-label="Undo"
-			title="Undo (Ctrl+Z)"
+			title="Undo ({modKey}+Z)"
 			disabled={!(snapshot?.canUndo ?? false)}
 			onclick={() => session.dispatch('undo')}
 		>
@@ -211,7 +370,7 @@
 		<button
 			class="icon-btn"
 			aria-label="Redo"
-			title="Redo (Ctrl+Shift+Z)"
+			title="Redo ({modKey}+Shift+Z)"
 			disabled={!(snapshot?.canRedo ?? false)}
 			onclick={() => session.dispatch('redo')}
 		>
@@ -280,6 +439,13 @@
 		background: var(--bg);
 		border-bottom: 1px solid var(--border-subtle);
 		user-select: none;
+		overflow-x: auto;
+		overflow-y: hidden;
+		scrollbar-width: none;
+	}
+
+	header::-webkit-scrollbar {
+		display: none;
 	}
 
 	header.mac {
@@ -289,8 +455,9 @@
 	.group {
 		display: flex;
 		align-items: center;
+		flex: none;
 		gap: 4px;
-		padding: 0 14px;
+		padding: 0 12px;
 		border-left: 1px solid var(--border-subtle);
 	}
 
@@ -405,10 +572,62 @@
 	}
 
 	.readout {
-		min-width: 44px;
+		min-width: 54px;
 		text-align: center;
 		font-size: 14px;
 		font-variant-numeric: tabular-nums;
+	}
+
+	.bpm-scrub {
+		cursor: ns-resize;
+		padding: 2px 4px;
+		touch-action: none;
+	}
+
+	.bpm-scrub:hover,
+	.bpm-scrub.dragging {
+		background: var(--surface-hover);
+	}
+
+	.bpm-input {
+		width: 54px;
+		height: 22px;
+		padding: 0 4px;
+		background: var(--surface);
+		border: 1px solid var(--green);
+		color: var(--text);
+		font-size: 13px;
+		font-variant-numeric: tabular-nums;
+		text-align: center;
+		appearance: textfield;
+		-moz-appearance: textfield;
+	}
+
+	.bpm-input::-webkit-outer-spin-button,
+	.bpm-input::-webkit-inner-spin-button {
+		-webkit-appearance: none;
+		margin: 0;
+	}
+
+	.tap-btn {
+		height: 22px;
+		padding: 0 6px;
+		font-size: 10px;
+		letter-spacing: 0.1em;
+		background: var(--surface);
+		border: 1px solid var(--border);
+		color: var(--text-subtle);
+	}
+
+	.tap-btn:hover {
+		color: var(--text);
+		border-color: var(--green);
+	}
+
+	.tap-btn:active {
+		background: var(--green);
+		color: var(--on-green);
+		border-color: var(--green);
 	}
 
 	.readout small {
@@ -420,6 +639,7 @@
 	}
 
 	.position {
+		flex: none;
 		padding: 0 14px;
 		border-left: 1px solid var(--border-subtle);
 		font-size: 18px;
@@ -436,8 +656,11 @@
 		margin-left: auto;
 		display: flex;
 		align-items: baseline;
+		flex: 1 1 0;
+		justify-content: flex-end;
 		gap: 10px;
 		min-width: 0;
+		overflow: hidden;
 		font-size: 11px;
 		color: var(--text-subtle);
 	}

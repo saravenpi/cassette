@@ -9,6 +9,7 @@ use crate::core::MAX_TRACKS;
 use crate::core::meter::MeterBank;
 use crate::core::render::RtCommand;
 use crate::models::instrument::{FilterMode, LfoTarget};
+use crate::models::song::MASTER_TRACK;
 use crate::models::{Arp, Instrument, Track, TrackKind, Waveform};
 
 /// Extended synth parameters carried by `SetInstrumentSynth`.
@@ -94,7 +95,6 @@ impl App {
         self.song.tracks.push(new_track);
         self.cursor.track = self.song.tracks.len() - 1;
         self.clamp_block();
-        self.engine.resync(&self.song);
         self.resync();
         self.meters = MeterBank::new(self.song.tracks.len());
         for t in 0..self.song.tracks.len() {
@@ -129,6 +129,7 @@ impl App {
             self.touch_notes(t);
             self.push_effects(t);
         }
+        self.push_effects(MASTER_TRACK);
         self.status = format!("deleted track {}", removed.name);
     }
 
@@ -152,7 +153,6 @@ impl App {
         self.cursor.track = insert_index;
         self.clamp_block();
         self.remap_sidechains(TrackShift::Inserted(insert_index));
-        self.engine.resync(&self.song);
         self.resync();
         self.meters = MeterBank::new(self.song.tracks.len());
         for t in 0..self.song.tracks.len() {
@@ -190,6 +190,7 @@ impl App {
             self.touch_notes(t);
             self.push_effects(t);
         }
+        self.push_effects(MASTER_TRACK);
         self.status = format!("moved track {track_name} to position {}", to + 1);
     }
 

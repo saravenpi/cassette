@@ -10,7 +10,7 @@ use crate::core::audio::SharedState;
 use crate::core::effects::{EffectHandoff, EffectInstance};
 use crate::core::sample::{NO_SLOT, SampleMsg, SampleTable, Slot};
 use crate::core::synth::{SampleCue, SynthEngine};
-use crate::models::{EffectChain, LoopRegion, Song};
+use crate::models::{EffectChain, LoopRegion, Song, WarpMode};
 use crate::utils::time::Tempo;
 use std::sync::Arc;
 
@@ -111,6 +111,12 @@ pub struct MirroredBlock {
     pub rate: f32,
     /// Tempo the material was laid out at, or zero to play it unwarped.
     pub source_bpm: f32,
+    /// Warp algorithm to use when song tempo differs from `source_bpm`.
+    pub warp_mode: WarpMode,
+    /// Per-clip pitch transpose in semitones.
+    pub transpose_semitones: f32,
+    /// Whether the clip plays its material backwards.
+    pub reverse: bool,
     /// Duration of the fade-in envelope in beats.
     pub fade_in_beats: f32,
     /// Duration of the fade-out envelope in beats.
@@ -398,6 +404,9 @@ pub struct RenderCore {
     count_in_left: u64,
     /// Frames the current count-in pre-roll lasts in all.
     count_in_total: u64,
+    /// Block index last started on each track, so a short sample reaching EOF
+    /// does not re-trigger every buffer while the playhead stays inside it.
+    active_block: [Option<u32>; MAX_TRACKS],
     /// Where the scoped track's frames go, once the engine hands it over.
     shared: Option<Arc<SharedState>>,
 }
@@ -435,16 +444,31 @@ impl RenderCore {
             click: Click::SILENT,
             count_in_left: 0,
             count_in_total: 0,
+            active_block: [None; MAX_TRACKS],
             shared: None,
         };
         core.set_tempo(song.bpm());
         core
     }
 
-    /// Set the tempo on the transport and on the synth's tempo-synced effects.
+    /// Set the tempo on the transport, the synth's effects, active voices and count-in.
     fn set_tempo(&mut self, bpm: f32) {
+        let old_fpb = self.transport.frames_per_beat();
         self.transport.set_bpm(bpm);
         self.synth.set_tempo(self.transport.bpm());
+        let new_fpb = self.transport.frames_per_beat();
+        if self.count_in_left > 0 && old_fpb > 0.0 && new_fpb > 0.0 {
+            let scale = new_fpb / old_fpb;
+            self.count_in_left = ((self.count_in_left as f64) * scale).round().max(1.0) as u64;
+            self.count_in_total = ((self.count_in_total as f64) * scale)
+                .round()
+                .max(self.count_in_left as f64) as u64;
+        }
+        let tracks = self.synth.track_count();
+        for track in 0..tracks {
+            self.follow_sample(track);
+            self.follow_notes(track);
+        }
     }
 
     /// Sample rate this core was built for.
@@ -462,6 +486,7 @@ impl RenderCore {
             return;
         };
         *slot = Some(blocks);
+        self.active_block[track] = None;
         self.refresh_song_end();
         self.follow_sample(track);
         self.follow_notes(track);
@@ -487,6 +512,21 @@ impl RenderCore {
     /// move re-sorts the lane under it; without this the block's end would no
     /// longer match the tag and the sample would ring on. A voice with no
     /// block left under the playhead fades out.
+    fn block_cue(block: &MirroredBlock, beats: f64, frames_per_beat: f64) -> SampleCue {
+        SampleCue {
+            offset_seconds: block.offset_seconds,
+            elapsed_frames: (beats - f64::from(block.start_beats)).max(0.0) * frames_per_beat,
+            rate: block.rate,
+            source_bpm: block.source_bpm,
+            warp_mode: block.warp_mode,
+            transpose_semitones: block.transpose_semitones,
+            reverse: block.reverse,
+            block_frames: f64::from(block.end_beats - block.start_beats).max(0.0) * frames_per_beat,
+            fade_in_frames: f64::from(block.fade_in_beats).max(0.0) * frames_per_beat,
+            fade_out_frames: f64::from(block.fade_out_beats).max(0.0) * frames_per_beat,
+        }
+    }
+
     fn follow_sample(&mut self, track: usize) {
         if !self.synth.is_sample_playing(track) {
             return;
@@ -500,15 +540,14 @@ impl RenderCore {
         match covering {
             Some(index) => {
                 let block = self.track_blocks(track)[index];
-                self.synth.retag_sample(track, index as u8);
-                self.synth.set_sample_fades(
-                    track,
-                    f64::from(block.end_beats - block.start_beats).max(0.0) * frames_per_beat,
-                    f64::from(block.fade_in_beats).max(0.0) * frames_per_beat,
-                    f64::from(block.fade_out_beats).max(0.0) * frames_per_beat,
-                );
+                let cue = Self::block_cue(&block, beats, frames_per_beat);
+                self.active_block[track] = Some(index as u32);
+                self.synth.sync_sample(track, index as u32, cue, block.gain);
             }
-            None => self.synth.release_playing_sample(track),
+            None => {
+                self.active_block[track] = None;
+                self.synth.release_playing_sample(track);
+            }
         }
     }
 
@@ -569,6 +608,7 @@ impl RenderCore {
                 self.synth.set_track_count(count as usize);
                 self.blocks.fill(None);
                 self.notes.fill(None);
+                self.active_block.fill(None);
                 self.song_end_beats = 0.0;
             }
             RtCommand::DeleteTrack { track } => {
@@ -577,9 +617,11 @@ impl RenderCore {
                 if track < count && count > 1 {
                     self.blocks[track..count].rotate_left(1);
                     self.notes[track..count].rotate_left(1);
+                    self.active_block[track..count].rotate_left(1);
                     let last = count - 1;
                     self.blocks[last] = None;
                     self.notes[last] = None;
+                    self.active_block[last] = None;
                     self.refresh_song_end();
                     self.synth.delete_track(track);
                 }
@@ -592,9 +634,11 @@ impl RenderCore {
                     if from < to {
                         self.blocks[from..=to].rotate_left(1);
                         self.notes[from..=to].rotate_left(1);
+                        self.active_block[from..=to].rotate_left(1);
                     } else {
                         self.blocks[to..=from].rotate_right(1);
                         self.notes[to..=from].rotate_right(1);
+                        self.active_block[to..=from].rotate_right(1);
                     }
                     self.synth.move_track(from, to);
                 }
@@ -623,6 +667,7 @@ impl RenderCore {
             RtCommand::Seek { beats } => {
                 self.cancel_count_in();
                 self.transport.seek_beats(beats);
+                self.active_block.fill(None);
                 self.synth.all_notes_off();
             }
             RtCommand::Play => {
@@ -632,6 +677,7 @@ impl RenderCore {
             RtCommand::Stop => {
                 self.cancel_count_in();
                 self.transport.stop();
+                self.active_block.fill(None);
                 self.synth.all_notes_off();
             }
             RtCommand::SetEffects { track, chain } => {
@@ -811,14 +857,19 @@ impl RenderCore {
         if let Some(end) = self.loop_end_frames() {
             if self.transport.position_frames() >= end {
                 self.transport.seek_beats(self.loop_span().0);
+                self.active_block.fill(None);
                 self.synth.release_timeline_notes();
             }
             span = span.min(end.saturating_sub(self.transport.position_frames()).max(1) as usize);
         }
         let from_beats = self.transport.position_beats_exact();
         if let Some(next) = self.next_event_after(from_beats, self.transport.beats_after(span)) {
-            let frames = ((next - from_beats) * self.transport.frames_per_beat()).ceil();
-            span = span.min((frames as usize).max(1));
+            let frames = ((next - from_beats) * self.transport.frames_per_beat()).floor() as usize;
+            let mut cut = frames.max(1);
+            while cut > 1 && self.transport.beats_after(cut) > next {
+                cut -= 1;
+            }
+            span = span.min(cut);
         }
         if self.metronome {
             span = self.begin_metronome_span(span);
@@ -884,43 +935,42 @@ impl RenderCore {
     /// A block already behind the playhead when its buffer arrives is entered at
     /// the offset the timeline implies, so its content stays in step rather than
     /// restarting from the top.
+    fn process_block_event(
+        &mut self,
+        track: usize,
+        tag: u32,
+        block: MirroredBlock,
+        window: (f64, f64),
+    ) {
+        let (from_beats, to_beats) = window;
+        if block.ends_in(from_beats, to_beats) {
+            self.synth.release_sample(track, tag);
+            if self.active_block[track] == Some(tag) {
+                self.active_block[track] = None;
+            }
+            return;
+        }
+        let should_start = block.starts_in(from_beats, to_beats)
+            || (block.covers(from_beats)
+                && !self.synth.is_sample_playing(track)
+                && self.active_block[track] != Some(tag));
+        if !should_start {
+            return;
+        }
+        let cue = Self::block_cue(&block, from_beats, self.transport.frames_per_beat());
+        self.active_block[track] = Some(tag);
+        self.synth
+            .play_sample_faded(track, EVENT_PITCH, block.slot, cue, block.gain, tag, true);
+    }
+
     fn start_blocks(&mut self, from_beats: f64, to_beats: f64) {
-        let frames_per_beat = self.transport.frames_per_beat();
         for track in 0..self.synth.track_count() {
-            let blocks = self.blocks[track].as_deref().unwrap_or(&[]);
-            for (index, block) in blocks.iter().enumerate() {
-                if block.slot == NO_SLOT {
-                    continue;
+            let count = self.track_blocks(track).len();
+            for index in 0..count {
+                let block = self.track_blocks(track)[index];
+                if block.slot != NO_SLOT {
+                    self.process_block_event(track, index as u32, block, (from_beats, to_beats));
                 }
-                if block.ends_in(from_beats, to_beats) {
-                    self.synth.release_sample(track, index as u8);
-                    continue;
-                }
-                let should_start = block.starts_in(from_beats, to_beats)
-                    || (block.covers(from_beats) && !self.synth.is_sample_playing(track));
-                if !should_start {
-                    continue;
-                }
-                let cue = SampleCue {
-                    offset_seconds: block.offset_seconds,
-                    elapsed_frames: (from_beats - f64::from(block.start_beats)).max(0.0)
-                        * frames_per_beat,
-                    rate: block.rate,
-                    source_bpm: block.source_bpm,
-                    block_frames: f64::from(block.end_beats - block.start_beats).max(0.0)
-                        * frames_per_beat,
-                    fade_in_frames: f64::from(block.fade_in_beats).max(0.0) * frames_per_beat,
-                    fade_out_frames: f64::from(block.fade_out_beats).max(0.0) * frames_per_beat,
-                };
-                self.synth.play_sample_faded(
-                    track,
-                    EVENT_PITCH,
-                    block.slot,
-                    cue,
-                    block.gain,
-                    index as u8,
-                    true,
-                );
             }
         }
     }
@@ -928,6 +978,11 @@ impl RenderCore {
     /// Read the master bus level from the synthesizer.
     pub fn master_level(&self) -> f32 {
         self.synth.master_level()
+    }
+
+    /// Read stereo master bus peak, RMS, and phase correlation metrics.
+    pub fn master_metrics(&self) -> crate::core::synth::MasterMetrics {
+        self.synth.master_metrics()
     }
 
     /// Transport position in frames.
@@ -1005,6 +1060,9 @@ mod tests {
                 offset_seconds: 0.0,
                 rate: 1.0,
                 source_bpm: 0.0,
+                warp_mode: WarpMode::Off,
+                transpose_semitones: 0.0,
+                reverse: false,
                 fade_in_beats: 0.0,
                 fade_out_beats: 0.0,
             })
@@ -1234,6 +1292,9 @@ mod tests {
                 offset_seconds: 0.0,
                 rate: 1.0,
                 source_bpm: 0.0,
+                warp_mode: WarpMode::Off,
+                transpose_semitones: 0.0,
+                reverse: false,
                 fade_in_beats: 0.0,
                 fade_out_beats: 0.0,
             }]),
@@ -1335,6 +1396,9 @@ mod tests {
                     offset_seconds,
                     rate: 1.0,
                     source_bpm: 0.0,
+                    warp_mode: WarpMode::Off,
+                    transpose_semitones: 0.0,
+                    reverse: false,
                     fade_in_beats: 0.0,
                     fade_out_beats: 0.0,
                 }]),
@@ -1372,6 +1436,9 @@ mod tests {
                 offset_seconds,
                 rate,
                 source_bpm: 0.0,
+                warp_mode: WarpMode::Off,
+                transpose_semitones: 0.0,
+                reverse: false,
                 fade_in_beats: 0.0,
                 fade_out_beats: 0.0,
             }]),
@@ -1729,6 +1796,9 @@ mod tests {
             offset_seconds: 0.0,
             rate: 1.0,
             source_bpm: 0.0,
+            warp_mode: WarpMode::Off,
+            transpose_semitones: 0.0,
+            reverse: false,
             fade_in_beats: 0.0,
             fade_out_beats: 0.0,
         };
@@ -1948,6 +2018,9 @@ mod tests {
             offset_seconds: 0.0,
             rate: 1.0,
             source_bpm: 0.0,
+            warp_mode: WarpMode::Off,
+            transpose_semitones: 0.0,
+            reverse: false,
             fade_in_beats: 0.0,
             fade_out_beats: 0.0,
         };

@@ -32,6 +32,7 @@ struct AudioThread {
     consumer: Consumer<RtCommand>,
     shared: Arc<SharedState>,
     master_level: Arc<AtomicU32>,
+    master_metrics: Arc<[AtomicU32; 7]>,
 }
 
 impl AudioThread {
@@ -48,6 +49,14 @@ impl AudioThread {
         let peaks = self.core.process(out);
         self.master_level
             .store(self.core.master_level().to_bits(), Ordering::Relaxed);
+        let m = self.core.master_metrics();
+        self.master_metrics[0].store(m.level_l.to_bits(), Ordering::Relaxed);
+        self.master_metrics[1].store(m.level_r.to_bits(), Ordering::Relaxed);
+        self.master_metrics[2].store(m.peak_l.to_bits(), Ordering::Relaxed);
+        self.master_metrics[3].store(m.peak_r.to_bits(), Ordering::Relaxed);
+        self.master_metrics[4].store(m.rms_l.to_bits(), Ordering::Relaxed);
+        self.master_metrics[5].store(m.rms_r.to_bits(), Ordering::Relaxed);
+        self.master_metrics[6].store(m.correlation.to_bits(), Ordering::Relaxed);
         self.shared.publish(
             self.core.position_frames(),
             self.core.is_playing(),
@@ -76,6 +85,7 @@ pub struct AudioEngine {
     effects: Mutex<EffectControl>,
     shared: Arc<SharedState>,
     master_level: Arc<AtomicU32>,
+    master_metrics: Arc<[AtomicU32; 7]>,
     sample_rate: u32,
     backend_name: &'static str,
     stream_port: Option<u16>,
@@ -138,11 +148,21 @@ impl AudioEngine {
         core.set_effect_rings(effect_consumer, return_producer);
         core.set_scope(shared.clone());
         let master_level = Arc::new(AtomicU32::new(0));
+        let master_metrics = Arc::new([
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+            AtomicU32::new(1.0f32.to_bits()),
+        ]);
         let mut thread = AudioThread {
             core,
             consumer,
             shared: shared.clone(),
             master_level: master_level.clone(),
+            master_metrics: master_metrics.clone(),
         };
         let render: RenderFn = Box::new(move |out: &mut [f32]| thread.process(out));
         backend.start(render)?;
@@ -185,6 +205,7 @@ impl AudioEngine {
             }),
             shared,
             master_level,
+            master_metrics,
             sample_rate,
             note,
         })
@@ -341,6 +362,19 @@ impl AudioEngine {
         f32::from_bits(self.master_level.load(Ordering::Relaxed))
     }
 
+    /// Read stereo master bus peak, RMS, and phase correlation metrics.
+    pub fn master_metrics(&self) -> crate::core::synth::MasterMetrics {
+        crate::core::synth::MasterMetrics {
+            level_l: f32::from_bits(self.master_metrics[0].load(Ordering::Relaxed)),
+            level_r: f32::from_bits(self.master_metrics[1].load(Ordering::Relaxed)),
+            peak_l: f32::from_bits(self.master_metrics[2].load(Ordering::Relaxed)),
+            peak_r: f32::from_bits(self.master_metrics[3].load(Ordering::Relaxed)),
+            rms_l: f32::from_bits(self.master_metrics[4].load(Ordering::Relaxed)),
+            rms_r: f32::from_bits(self.master_metrics[5].load(Ordering::Relaxed)),
+            correlation: f32::from_bits(self.master_metrics[6].load(Ordering::Relaxed)),
+        }
+    }
+
     /// Free any effect instances returned by the audio thread.
     pub fn collect_garbage(&self) {
         if let Ok(mut effects) = self.effects.lock() {
@@ -446,6 +480,14 @@ impl AudioEngine {
         })
     }
 
+    /// Reset cached effect chains so subsequent updates allocate fresh DSP state.
+    pub fn reset_effect_chains(&self) {
+        if let Ok(mut effects) = self.effects.lock() {
+            effects.last_chains.fill(EffectChain::EMPTY);
+            effects.last_master_chain = EffectChain::EMPTY;
+        }
+    }
+
     /// Re-send the entire song to the audio thread. Recovery path when the
     /// command queue has overflowed, and used after bulk edits.
     ///
@@ -454,16 +496,17 @@ impl AudioEngine {
     /// each block points at and pushes the real mirror with
     /// [`AudioEngine::set_blocks`].
     pub fn resync(&self, song: &Song) -> bool {
+        let count = song.tracks.len().min(MAX_TRACKS);
+        if let Ok(mut effects) = self.effects.lock() {
+            effects.last_chains[count..MAX_TRACKS].fill(EffectChain::EMPTY);
+        }
         let mut ok = true;
-        // Setting the track count also clears the audio-side block mirror.
-        ok &= self.send(RtCommand::SetTrackCount {
-            count: song.tracks.len().min(crate::core::MAX_TRACKS) as u8,
-        });
+        ok &= self.send(RtCommand::SetTrackCount { count: count as u8 });
         ok &= self.send(RtCommand::SetBpm { bpm: song.bpm() });
         ok &= self.send(RtCommand::loop_region(song.loop_region()));
         ok &= self.set_master_volume(song.master_volume);
         ok &= self.set_master_effects(&EffectChain::from_effects(&song.master_effects));
-        for (track_index, track) in song.tracks.iter().enumerate() {
+        for (track_index, track) in song.tracks.iter().take(count).enumerate() {
             let track_id = track_index as u8;
             ok &= self.send(RtCommand::SetTrackInstrument {
                 track: track_id,
@@ -484,10 +527,13 @@ impl AudioEngine {
                     start_beats: block.start_beats,
                     end_beats: block.start_beats + block.length_beats,
                     slot: NO_SLOT,
-                    gain: 1.0,
+                    gain: block.linear_gain(),
                     offset_seconds: block.offset_seconds,
                     rate: block.rate,
                     source_bpm: block.source_bpm,
+                    warp_mode: block.effective_warp_mode(),
+                    transpose_semitones: block.transpose_semitones,
+                    reverse: block.reverse,
                     fade_in_beats: block.fade_in_beats,
                     fade_out_beats: block.fade_out_beats,
                 })
@@ -561,5 +607,30 @@ mod tests {
         assert_eq!(engine.backend_name(), "stream");
         assert!(engine.stream_port().is_some());
         assert!(engine.note().contains("streaming"));
+    }
+
+    #[test]
+    fn resync_clears_removed_track_effect_chains_and_reset_clears_all() {
+        let mut song = Song::new();
+        let mut fx = crate::models::Effect::new(crate::models::EffectKind::Delay);
+        fx.id = 7;
+        song.tracks[3].effects.push(fx);
+        song.master_effects.push(fx);
+        let engine = AudioEngine::start_silent(&song).expect("engine should start");
+
+        song.tracks.truncate(2);
+        assert!(engine.resync(&song));
+        {
+            let effects = engine.effects.lock().unwrap();
+            assert_eq!(effects.last_chains[3].len, 0);
+            assert_eq!(effects.last_master_chain.len, 1);
+        }
+
+        engine.reset_effect_chains();
+        {
+            let effects = engine.effects.lock().unwrap();
+            assert!(effects.last_chains.iter().all(|c| c.len == 0));
+            assert_eq!(effects.last_master_chain.len, 0);
+        }
     }
 }

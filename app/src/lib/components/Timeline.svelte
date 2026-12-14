@@ -35,6 +35,7 @@
 	import { laneUnder } from '$lib/drag.svelte';
 	import { emptyTimelineMenu, markAt, selectionMenu } from '$lib/menu';
 	import { menu } from '$lib/menu.svelte';
+	import { KeyedQueue } from '$lib/queue';
 	import { formatRangeLength, rangeLength } from '$lib/selection';
 	import { selection } from '$lib/selection.svelte';
 	import { session, type Hover } from '$lib/session.svelte';
@@ -57,6 +58,8 @@
 	let trackHeights = $state<Record<number, number>>({});
 	let trackReorder = $state<TrackReorder | null>(null);
 	let draggedMasterVolume = $state<number | null>(null);
+	const masterVolumeQueue = new KeyedQueue<number>();
+	let masterVolumeFrame = 0;
 	let cancelResize: (() => void) | null = null;
 	let hoverFrame = 0;
 	let pointer: { x: number; y: number; free: boolean } | null = null;
@@ -183,7 +186,6 @@
 				session.deselectEffect();
 				session.selectTrack(endLane.track);
 				session.insertBeat = Math.max(0, endSnapped);
-				session.dispatch({ selectTrack: { track: endLane.track } });
 			}
 		};
 
@@ -432,8 +434,38 @@
 		window.removeEventListener('pointercancel', onTrackReorderEnd);
 	}
 
+	function flushMasterVolume(): void {
+		if (masterVolumeFrame !== 0) {
+			cancelAnimationFrame(masterVolumeFrame);
+			masterVolumeFrame = 0;
+		}
+		for (const volume of masterVolumeQueue.drain()) {
+			session.dispatch({ setMasterVolume: { volume } });
+		}
+	}
+
+	function queueMasterVolume(volume: number): void {
+		masterVolumeQueue.set(0, volume);
+		if (masterVolumeFrame === 0) {
+			masterVolumeFrame = requestAnimationFrame(() => {
+				masterVolumeFrame = 0;
+				for (const next of masterVolumeQueue.drain()) {
+					session.dispatch({ setMasterVolume: { volume: next } });
+				}
+			});
+		}
+	}
+
+	function resetMasterVolume(): void {
+		flushMasterVolume();
+		session.dispatch('checkpoint');
+		draggedMasterVolume = 0.85;
+		session.dispatch({ setMasterVolume: { volume: 0.85 } });
+	}
+
 	onDestroy(() => {
 		cancelAnimationFrame(hoverFrame);
+		flushMasterVolume();
 		cancelResize?.();
 		stopTrackReorder();
 		session.hover = null;
@@ -575,26 +607,24 @@
 								style="--filled: {rangePercent(masterVolume, 0, 1)}"
 								aria-label="Master volume"
 								onpointerdown={(event) => {
-									if (event.detail === 2) {
-										session.dispatch('checkpoint');
-										draggedMasterVolume = 0.85;
-										session.dispatch({ setMasterVolume: { volume: 0.85 } });
-									} else {
+									if (event.detail < 2) {
 										session.dispatch('checkpoint');
 									}
 								}}
-								ondblclick={() => {
-									session.dispatch('checkpoint');
-									draggedMasterVolume = 0.85;
-									session.dispatch({ setMasterVolume: { volume: 0.85 } });
-								}}
+								ondblclick={resetMasterVolume}
 								oninput={(event) => {
 									const val = Number(event.currentTarget.value);
 									draggedMasterVolume = val;
-									session.dispatch({ setMasterVolume: { volume: val } });
+									queueMasterVolume(val);
 								}}
-								onchange={() => (draggedMasterVolume = null)}
-								onblur={() => (draggedMasterVolume = null)}
+								onchange={() => {
+									flushMasterVolume();
+									draggedMasterVolume = null;
+								}}
+								onblur={() => {
+									flushMasterVolume();
+									draggedMasterVolume = null;
+								}}
 							/>
 							<span class="master-meter"><i style="width: {masterLevel}%"></i></span>
 						</div>

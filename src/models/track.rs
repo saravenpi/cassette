@@ -42,6 +42,21 @@ impl TrackKind {
     }
 }
 
+/// How an audio block adapts when song tempo changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WarpMode {
+    #[default]
+    Off,
+    RePitch,
+    Beats,
+    Complex,
+}
+
+fn default_warp_mode() -> WarpMode {
+    WarpMode::Beats
+}
+
 /// Longest block the user can drag out, in beats.
 pub const MAX_LENGTH_BEATS: f32 = 512.0;
 
@@ -86,6 +101,18 @@ pub struct Block {
     /// material at its own speed whatever the tempo.
     #[serde(default)]
     pub source_bpm: f32,
+    /// How this audio block stretches when the song tempo differs from `source_bpm`.
+    #[serde(default = "default_warp_mode")]
+    pub warp_mode: WarpMode,
+    /// Per-clip gain offset in decibels, clamped to `-24.0..=24.0`.
+    #[serde(default)]
+    pub gain_db: f32,
+    /// Per-clip pitch transpose in semitones, clamped to `-24.0..=24.0`.
+    #[serde(default)]
+    pub transpose_semitones: f32,
+    /// Whether this audio block plays its material backwards.
+    #[serde(default)]
+    pub reverse: bool,
     /// Duration of the fade-in envelope in beats.
     #[serde(default)]
     pub fade_in_beats: f32,
@@ -107,6 +134,14 @@ impl Block {
     pub const MIN_RATE: f32 = 0.25;
     /// Fastest an audio block's material may be squeezed to play.
     pub const MAX_RATE: f32 = 4.0;
+    /// Minimum per-clip gain in decibels.
+    pub const MIN_GAIN_DB: f32 = -24.0;
+    /// Maximum per-clip gain in decibels.
+    pub const MAX_GAIN_DB: f32 = 24.0;
+    /// Minimum per-clip transpose in semitones.
+    pub const MIN_TRANSPOSE: f32 = -24.0;
+    /// Maximum per-clip transpose in semitones.
+    pub const MAX_TRANSPOSE: f32 = 24.0;
 
     /// Create a block.
     pub fn new(
@@ -126,9 +161,33 @@ impl Block {
             offset_seconds: 0.0,
             rate: 1.0,
             source_bpm: 0.0,
+            warp_mode: WarpMode::Off,
+            gain_db: 0.0,
+            transpose_semitones: 0.0,
+            reverse: false,
             fade_in_beats: 0.0,
             fade_out_beats: 0.0,
         }
+    }
+
+    /// Whether this block actively warps to song tempo.
+    pub fn is_warped(&self) -> bool {
+        self.warp_mode != WarpMode::Off && self.source_bpm >= 20.0
+    }
+
+    /// Effective warp mode, falling back to `Off` when no valid `source_bpm` is set.
+    pub fn effective_warp_mode(&self) -> WarpMode {
+        if self.is_warped() {
+            self.warp_mode
+        } else {
+            WarpMode::Off
+        }
+    }
+
+    /// Linear amplitude multiplier derived from `gain_db`.
+    pub fn linear_gain(&self) -> f32 {
+        let db = finite_or(self.gain_db, 0.0).clamp(Self::MIN_GAIN_DB, Self::MAX_GAIN_DB);
+        10.0f32.powf(db / 20.0)
     }
 
     /// Keep fade-in and fade-out durations non-negative and within the block length.
@@ -151,7 +210,7 @@ impl Block {
     /// tempo of `1 / seconds_per_beat`. A warped block covers the same
     /// material per beat at any tempo.
     pub fn material_per_beat(&self, seconds_per_beat: f32) -> f32 {
-        if self.source_bpm > 0.0 {
+        if self.is_warped() {
             60.0 / self.source_bpm * self.rate
         } else {
             seconds_per_beat * self.rate
@@ -221,6 +280,10 @@ impl Block {
             offset_seconds,
             rate: self.rate,
             source_bpm: self.source_bpm,
+            warp_mode: self.warp_mode,
+            gain_db: self.gain_db,
+            transpose_semitones: self.transpose_semitones,
+            reverse: self.reverse,
             fade_in_beats: 0.0,
             fade_out_beats: right_fade_out,
         };
@@ -280,7 +343,8 @@ impl Block {
         }
         let old_len = self.length_beats.max(Self::MIN_LENGTH_BEATS);
         let material = self.length_beats * self.rate;
-        let rate = (material / wanted).clamp(Self::MIN_RATE, Self::MAX_RATE);
+        let min_rate = (material / MAX_LENGTH_BEATS).max(Self::MIN_RATE);
+        let rate = (material / wanted).clamp(min_rate, Self::MAX_RATE);
         self.rate = rate;
         self.length_beats = clamp_length(material / rate);
         let scale = self.length_beats / old_len;
@@ -415,6 +479,13 @@ impl Track {
             instrument.pitch_decay,
             instrument.fm_ratio,
             instrument.fm_index,
+            instrument.osc2_detune,
+            instrument.osc2_level,
+            instrument.pulse_width,
+            instrument.unison_spread,
+            instrument.glide,
+            instrument.lfo_rate,
+            instrument.lfo_depth,
         ];
         if numbers.iter().any(|n| !n.is_finite()) {
             return Err(format!("track {:?} holds a non-finite number", self.name));
@@ -453,6 +524,14 @@ impl Track {
         instrument.pitch_decay = instrument.pitch_decay.clamp(0.001, 10.0);
         instrument.fm_ratio = instrument.fm_ratio.clamp(0.01, 32.0);
         instrument.fm_index = instrument.fm_index.clamp(0.0, 10.0);
+        instrument.osc2_octave = instrument.osc2_octave.clamp(-4, 4);
+        instrument.osc2_detune = instrument.osc2_detune.clamp(-100.0, 100.0);
+        instrument.osc2_level = instrument.osc2_level.clamp(0.0, 1.0);
+        instrument.pulse_width = instrument.pulse_width.clamp(0.05, 0.95);
+        instrument.unison_spread = instrument.unison_spread.clamp(0.0, 1.0);
+        instrument.glide = instrument.glide.clamp(0.0, 2.0);
+        instrument.lfo_rate = instrument.lfo_rate.clamp(0.05, 30.0);
+        instrument.lfo_depth = instrument.lfo_depth.clamp(0.0, 1.0);
         if let Some(color) = self.color_index {
             self.color_index = Some(color % 8);
         }
@@ -466,18 +545,37 @@ impl Track {
                 block.length_beats,
                 block.offset_seconds,
                 block.rate,
+                block.source_bpm,
+                block.gain_db,
+                block.transpose_semitones,
+                block.fade_in_beats,
+                block.fade_out_beats,
             );
             block.set_start(before.0);
             block.set_length(before.1);
             block.offset_seconds = finite_or(before.2, 0.0).max(0.0);
             block.rate = unit_rate_or(before.3);
-            block.source_bpm = finite_or(block.source_bpm, 0.0).clamp(0.0, 400.0);
+            let sbpm = finite_or(block.source_bpm, 0.0);
+            block.source_bpm = if sbpm <= 0.0 {
+                0.0
+            } else {
+                sbpm.clamp(20.0, 400.0)
+            };
+            block.gain_db =
+                finite_or(block.gain_db, 0.0).clamp(Block::MIN_GAIN_DB, Block::MAX_GAIN_DB);
+            block.transpose_semitones = finite_or(block.transpose_semitones, 0.0)
+                .clamp(Block::MIN_TRANSPOSE, Block::MAX_TRANSPOSE);
             block.clamp_fades();
             let after = (
                 block.start_beats,
                 block.length_beats,
                 block.offset_seconds,
                 block.rate,
+                block.source_bpm,
+                block.gain_db,
+                block.transpose_semitones,
+                block.fade_in_beats,
+                block.fade_out_beats,
             );
             if before != after {
                 clamped += 1;
@@ -672,6 +770,10 @@ mod tests {
                 offset_seconds: 0.0,
                 rate: 1.0,
                 source_bpm: 0.0,
+                warp_mode: WarpMode::Off,
+                gain_db: 0.0,
+                transpose_semitones: 0.0,
+                reverse: false,
                 fade_in_beats: 0.0,
                 fade_out_beats: 0.0,
             });

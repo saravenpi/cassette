@@ -24,7 +24,10 @@
 	import CompressorView from './CompressorView.svelte';
 	import Device from './Device.svelte';
 	import EqEightView from './EqEightView.svelte';
+	import FilterView from './FilterView.svelte';
 	import Knob from './Knob.svelte';
+	import LimiterView from './LimiterView.svelte';
+	import SaturatorView from './SaturatorView.svelte';
 	import VoiceEditor from './VoiceEditor.svelte';
 
 	const GAP = 6;
@@ -271,6 +274,12 @@
 						<EqEightView {effect} {index} {at} />
 					{:else if effect.kind === 'compressor'}
 						<CompressorView {effect} {index} {at} />
+					{:else if effect.kind === 'limiter'}
+						<LimiterView {effect} {index} {at} />
+					{:else if effect.kind === 'filter'}
+						<FilterView {effect} {index} {at} />
+					{:else if effect.kind === 'saturator'}
+						<SaturatorView {effect} {index} {at} />
 					{:else}
 						<div class="params">
 							{#each spec.params as param, p (param.name)}

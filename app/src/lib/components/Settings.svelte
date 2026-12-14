@@ -15,7 +15,13 @@
 	let defaultOutput = $state<string | null>(null);
 	let defaultInput = $state<string | null>(null);
 	let loadingDevices = $state(false);
-	let inputMonitoring = $state(false);
+	let modalEl = $state<HTMLDivElement | null>(null);
+	let previousFocus: HTMLElement | null = null;
+
+	const isMac = typeof navigator !== 'undefined' && /Macintosh|Mac OS X/.test(navigator.userAgent);
+	const modKey = isMac ? 'Cmd' : 'Ctrl';
+	const FOCUSABLE_SELECTOR =
+		'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
 
 	async function refreshDevices(): Promise<void> {
 		loadingDevices = true;
@@ -31,15 +37,52 @@
 	}
 
 	$effect(() => {
+		if (session.snapshot !== null) {
+			settingsStore.syncOutputDevice();
+		}
+	});
+
+	$effect(() => {
 		if (settingsStore.isOpen) {
+			previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 			void refreshDevices();
+			queueMicrotask(() => {
+				if (!settingsStore.isOpen || !modalEl) return;
+				const first = modalEl.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+				first?.focus();
+			});
+		} else if (previousFocus) {
+			previousFocus.focus();
+			previousFocus = null;
 		}
 	});
 
 	function onKeyDown(event: KeyboardEvent): void {
-		if (settingsStore.isOpen && event.key === 'Escape') {
+		if (!settingsStore.isOpen) return;
+		if (event.key === 'Escape') {
 			event.stopPropagation();
 			settingsStore.close();
+			return;
+		}
+		if (event.key === 'Tab' && modalEl) {
+			event.stopPropagation();
+			const focusables = Array.from(modalEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+			if (focusables.length === 0) {
+				event.preventDefault();
+				return;
+			}
+			const first = focusables[0];
+			const last = focusables[focusables.length - 1];
+			const active = document.activeElement;
+			if (event.shiftKey) {
+				if (active === first || !modalEl.contains(active)) {
+					event.preventDefault();
+					last.focus();
+				}
+			} else if (active === last || !modalEl.contains(active)) {
+				event.preventDefault();
+				first.focus();
+			}
 		}
 	}
 
@@ -62,7 +105,7 @@
 		onclick={onBackdropClick}
 		onkeydown={onKeyDown}
 	>
-		<div class="modal">
+		<div class="modal" bind:this={modalEl}>
 			<div class="modal-body">
 				<nav class="sidebar" aria-label="Settings categories">
 					{#each TABS as tab (tab.id)}
@@ -156,24 +199,6 @@
 								</div>
 								<div class="value-group">
 									<span class="mono-value">{session.snapshot?.sampleRate ?? 44100} Hz</span>
-								</div>
-							</div>
-
-							<div class="row">
-								<div class="label-group">
-									<span class="label">Input Monitoring</span>
-									<span class="desc">Pass input signal through armed audio tracks</span>
-								</div>
-								<div class="value-group">
-									<button
-										type="button"
-										class="toggle-btn"
-										class:active={inputMonitoring}
-										aria-pressed={inputMonitoring}
-										onclick={() => (inputMonitoring = !inputMonitoring)}
-									>
-										{inputMonitoring ? 'ON' : 'OFF'}
-									</button>
 								</div>
 							</div>
 						</section>
@@ -328,19 +353,19 @@
 											<td>Switch Clip / Devices detail view</td>
 										</tr>
 										<tr>
-											<td><kbd>Ctrl</kbd> + <kbd>U</kbd></td>
+											<td><kbd>{modKey}</kbd> + <kbd>U</kbd></td>
 											<td>Quantize notes to active grid</td>
 										</tr>
 										<tr>
-											<td><kbd>Ctrl</kbd> + <kbd>T</kbd></td>
+											<td><kbd>{modKey}</kbd> + <kbd>T</kbd></td>
 											<td>Add Audio Track (Shift for MIDI)</td>
 										</tr>
 										<tr>
-											<td><kbd>Ctrl</kbd> + <kbd>D</kbd></td>
+											<td><kbd>{modKey}</kbd> + <kbd>D</kbd></td>
 											<td>Duplicate selected block</td>
 										</tr>
 										<tr>
-											<td><kbd>Ctrl</kbd> + <kbd>E</kbd></td>
+											<td><kbd>{modKey}</kbd> + <kbd>E</kbd></td>
 											<td>Split block at playhead</td>
 										</tr>
 										<tr>
@@ -360,11 +385,11 @@
 											<td>Toggle track mute / solo</td>
 										</tr>
 										<tr>
-											<td><kbd>Ctrl</kbd> + <kbd>Z</kbd></td>
+											<td><kbd>{modKey}</kbd> + <kbd>Z</kbd></td>
 											<td>Undo (Shift to redo)</td>
 										</tr>
 										<tr>
-											<td><kbd>Ctrl</kbd> + <kbd>S</kbd></td>
+											<td><kbd>{modKey}</kbd> + <kbd>S</kbd></td>
 											<td>Save project (Shift for Save As)</td>
 										</tr>
 										<tr>

@@ -5,11 +5,17 @@
 	import { waveWindow, waveformPoints } from '$lib/geometry';
 	import { trackColor } from '$lib/palette';
 	import { session } from '$lib/session.svelte';
-	import type { BlockView, ClipSpectrum, TrackView, Waveform } from '$lib/wire';
+	import type { BlockView, ClipSpectrum, TrackView, WarpMode, Waveform } from '$lib/wire';
 
 	const WAVE_HEIGHT = 120;
 	const BINS = 36;
 	const DB_GRID = [-12, -24, -36, -48];
+	const WARP_MODES: { id: WarpMode; label: string }[] = [
+		{ id: 'off', label: 'Off' },
+		{ id: 'rePitch', label: 'RePitch' },
+		{ id: 'beats', label: 'Beats' },
+		{ id: 'complex', label: 'Complex' }
+	];
 
 	interface Props {
 		track: number;
@@ -35,6 +41,11 @@
 	const playheadBeats = $derived(session.snapshot?.transportPositionBeats ?? 0);
 	const fadeInBeats = $derived(block.fadeInBeats ?? 0);
 	const fadeOutBeats = $derived(block.fadeOutBeats ?? 0);
+	const warpMode = $derived<WarpMode>(block.warpMode ?? 'off');
+	const sourceBpm = $derived(block.sourceBpm ?? 120);
+	const gainDb = $derived(block.gainDb ?? 0);
+	const transposeSemitones = $derived(block.transposeSemitones ?? 0);
+	const reverse = $derived(block.reverse ?? false);
 
 	const playheadInClip = $derived(
 		playheadBeats >= block.startBeats && playheadBeats <= block.startBeats + block.lengthBeats
@@ -178,30 +189,74 @@
 		return { area, line, peak };
 	});
 
-	function setFadeIn(event: Event): void {
+	const linearGain = $derived(Math.pow(10, gainDb / 20));
+	const clipOver = $derived.by(() => {
+		if (wave === null) return false;
+		return wave.peaks.some((p) => p * linearGain > 1.0);
+	});
+
+	const waveRmsPoints = $derived.by(() => {
+		if (wave === null) return '';
+		const n = wave.peaks.length;
+		if (n === 0) return '';
+		const mid = WAVE_HEIGHT / 2;
+		const top: string[] = [];
+		const bot: string[] = [];
+		for (let i = 0; i < n; i++) {
+			const x = (i / Math.max(1, n - 1)) * 100;
+			const amp = Math.min(1, wave.peaks[i] * linearGain * 0.62) * (mid - 2);
+			top.push(`${x.toFixed(2)},${(mid - amp).toFixed(2)}`);
+			bot.push(`${x.toFixed(2)},${(mid + amp).toFixed(2)}`);
+		}
+		return `${top.join(' ')} ${bot.reverse().join(' ')}`;
+	});
+
+	const scaledWavePoints = $derived.by(() => {
+		if (wave === null) return '';
+		const n = wave.peaks.length;
+		if (n === 0) return '';
+		const mid = WAVE_HEIGHT / 2;
+		const top: string[] = [];
+		const bot: string[] = [];
+		for (let i = 0; i < n; i++) {
+			const x = (i / Math.max(1, n - 1)) * 100;
+			const amp = Math.min(1, wave.peaks[i] * linearGain) * (mid - 1);
+			top.push(`${x.toFixed(2)},${(mid - amp).toFixed(2)}`);
+			bot.push(`${x.toFixed(2)},${(mid + amp).toFixed(2)}`);
+		}
+		return `${top.join(' ')} ${bot.reverse().join(' ')}`;
+	});
+
+	function setFade(edge: 'in' | 'out', event: Event): void {
 		const val = Number((event.currentTarget as HTMLInputElement).value);
 		if (!Number.isFinite(val)) return;
-		session.dispatch({
-			setBlockFades: {
-				track,
-				block: blockIndex,
-				fadeInBeats: Math.max(0, Math.min(block.lengthBeats - fadeOutBeats, val)),
-				fadeOutBeats
-			}
-		});
+		const fadeIn = edge === 'in' ? Math.max(0, Math.min(block.lengthBeats - fadeOutBeats, val)) : fadeInBeats;
+		const fadeOut = edge === 'out' ? Math.max(0, Math.min(block.lengthBeats - fadeInBeats, val)) : fadeOutBeats;
+		session.dispatch({ setBlockFades: { track, block: blockIndex, fadeInBeats: fadeIn, fadeOutBeats: fadeOut } });
 	}
 
-	function setFadeOut(event: Event): void {
+	function setWarpMode(mode: WarpMode): void {
+		session.dispatch('checkpoint');
+		session.dispatch({ setBlockWarpMode: { track, block: blockIndex, warpMode: mode } });
+	}
+
+	function setGain(event: Event): void {
 		const val = Number((event.currentTarget as HTMLInputElement).value);
 		if (!Number.isFinite(val)) return;
-		session.dispatch({
-			setBlockFades: {
-				track,
-				block: blockIndex,
-				fadeInBeats,
-				fadeOutBeats: Math.max(0, Math.min(block.lengthBeats - fadeInBeats, val))
-			}
-		});
+		const clamped = Math.max(-24, Math.min(24, Number(val.toFixed(1))));
+		session.dispatch({ setBlockGain: { track, block: blockIndex, gainDb: clamped } });
+	}
+
+	function setTranspose(event: Event): void {
+		const val = Number((event.currentTarget as HTMLInputElement).value);
+		if (!Number.isFinite(val)) return;
+		const clamped = Math.max(-24, Math.min(24, Math.round(val)));
+		session.dispatch({ setBlockTranspose: { track, block: blockIndex, transposeSemitones: clamped } });
+	}
+
+	function toggleReverse(): void {
+		session.dispatch('checkpoint');
+		session.dispatch({ setBlockReverse: { track, block: blockIndex, reverse: !reverse } });
 	}
 </script>
 
@@ -231,39 +286,126 @@
 			</div>
 		</div>
 
-		<div class="fade-controls">
-			<label class="fade-row">
-				<span class="fade-label">FADE IN</span>
-				<input
-					type="range"
-					min="0"
-					max={Math.max(0.25, block.lengthBeats - fadeOutBeats)}
-					step="0.05"
-					value={fadeInBeats}
-					onpointerdown={() => session.dispatch('checkpoint')}
-					oninput={setFadeIn}
-				/>
-				<span class="fade-val">{fadeInBeats.toFixed(2)}b</span>
-			</label>
-			<label class="fade-row">
-				<span class="fade-label">FADE OUT</span>
-				<input
-					type="range"
-					min="0"
-					max={Math.max(0.25, block.lengthBeats - fadeInBeats)}
-					step="0.05"
-					value={fadeOutBeats}
-					onpointerdown={() => session.dispatch('checkpoint')}
-					oninput={setFadeOut}
-				/>
-				<span class="fade-val">{fadeOutBeats.toFixed(2)}b</span>
-			</label>
+		<div class="clip-controls">
+			<div class="warp-section">
+				<div class="section-row">
+					<span class="fade-label">WARP</span>
+					{#if warpMode !== 'off'}
+						<span class="source-bpm">{sourceBpm.toFixed(1)} bpm</span>
+					{/if}
+					<button
+						type="button"
+						class="rev-btn"
+						aria-pressed={reverse}
+						title="Reverse clip audio"
+						onclick={toggleReverse}
+					>
+						Rev
+					</button>
+				</div>
+				<div class="warp-seg" role="group" aria-label="Warp mode">
+					{#each WARP_MODES as mode (mode.id)}
+						<button
+							type="button"
+							class="warp-btn"
+							aria-pressed={warpMode === mode.id}
+							onclick={() => setWarpMode(mode.id)}
+						>
+							{mode.label}
+						</button>
+					{/each}
+				</div>
+			</div>
+
+			<div class="fade-controls">
+				<label class="fade-row">
+					<span class="fade-label">GAIN</span>
+					<input
+						type="range"
+						min="-24"
+						max="24"
+						step="0.5"
+						value={gainDb}
+						title="Clip gain (double-click to reset)"
+						onpointerdown={(event) => {
+							if (event.detail === 2) {
+								event.preventDefault();
+								return;
+							}
+							session.dispatch('checkpoint');
+						}}
+						ondblclick={() => {
+							session.dispatch('checkpoint');
+							session.dispatch({ setBlockGain: { track, block: blockIndex, gainDb: 0 } });
+						}}
+						oninput={setGain}
+					/>
+					<span class="fade-val">{gainDb > 0 ? `+${gainDb.toFixed(1)}` : gainDb.toFixed(1)}dB</span>
+				</label>
+				<label class="fade-row">
+					<span class="fade-label">PITCH</span>
+					<input
+						type="range"
+						min="-24"
+						max="24"
+						step="1"
+						value={transposeSemitones}
+						title="Transpose in semitones (double-click to reset)"
+						onpointerdown={(event) => {
+							if (event.detail === 2) {
+								event.preventDefault();
+								return;
+							}
+							session.dispatch('checkpoint');
+						}}
+						ondblclick={() => {
+							session.dispatch('checkpoint');
+							session.dispatch({ setBlockTranspose: { track, block: blockIndex, transposeSemitones: 0 } });
+						}}
+						oninput={setTranspose}
+					/>
+					<span class="fade-val">
+						{transposeSemitones > 0 ? `+${Math.round(transposeSemitones)}` : Math.round(transposeSemitones)}st
+					</span>
+				</label>
+				<label class="fade-row">
+					<span class="fade-label">FADE IN</span>
+					<input
+						type="range"
+						min="0"
+						max={Math.max(0.25, block.lengthBeats - fadeOutBeats)}
+						step="0.05"
+						value={fadeInBeats}
+						onpointerdown={() => session.dispatch('checkpoint')}
+						oninput={(e) => setFade('in', e)}
+					/>
+					<span class="fade-val">{fadeInBeats.toFixed(2)}b</span>
+				</label>
+				<label class="fade-row">
+					<span class="fade-label">FADE OUT</span>
+					<input
+						type="range"
+						min="0"
+						max={Math.max(0.25, block.lengthBeats - fadeInBeats)}
+						step="0.05"
+						value={fadeOutBeats}
+						onpointerdown={() => session.dispatch('checkpoint')}
+						oninput={(e) => setFade('out', e)}
+					/>
+					<span class="fade-val">{fadeOutBeats.toFixed(2)}b</span>
+				</label>
+			</div>
 		</div>
 	</aside>
 
 	<div class="wave-pane" bind:clientWidth={waveWidth}>
-		<div class="pane-label">WAVEFORM &amp; FADES</div>
-		{#if wave !== null && visible !== null && wavePoints !== ''}
+		<div class="pane-label">
+			<span>WAVEFORM &amp; FADES</span>
+			{#if clipOver}
+				<span class="clip-warn">OVER 0 dBFS</span>
+			{/if}
+		</div>
+		{#if wave !== null && visible !== null && scaledWavePoints !== ''}
 			{@const w = Math.max(120, waveWidth)}
 			{@const inW = (fadeInBeats / Math.max(0.001, block.lengthBeats)) * w}
 			{@const outW = (fadeOutBeats / Math.max(0.001, block.lengthBeats)) * w}
@@ -273,7 +415,15 @@
 				viewBox="{visible.x} 0 {visible.width} {WAVE_HEIGHT}"
 				preserveAspectRatio="none"
 			>
-				<polygon points={wavePoints} fill={fillColor} stroke={fillColor} />
+				<line x1={visible.x} y1={WAVE_HEIGHT / 2} x2={visible.x + visible.width} y2={WAVE_HEIGHT / 2} class="wave-zero" />
+				<polygon
+					points={scaledWavePoints}
+					fill={clipOver ? 'var(--danger)' : fillColor}
+					fill-opacity="0.45"
+					stroke={clipOver ? 'var(--danger)' : fillColor}
+					stroke-width="0.4"
+				/>
+				<polygon points={waveRmsPoints} fill={fillColor} fill-opacity="0.88" />
 			</svg>
 			<svg class="clip-fade-svg" viewBox="0 0 {w} 100" preserveAspectRatio="none">
 				{#if inW > 0.5}
@@ -357,18 +507,21 @@
 		padding: 8px;
 		background: var(--bg);
 		user-select: none;
+		overflow-x: auto;
+		overflow-y: hidden;
 	}
 
 	.clip-sidebar {
 		flex: none;
-		width: 196px;
+		width: 224px;
 		display: flex;
 		flex-direction: column;
-		justify-content: space-between;
+		gap: 6px;
 		padding: 8px;
 		background: var(--surface);
 		border: 1px solid var(--border);
 		border-left: 2px solid var(--clip-color);
+		overflow-y: auto;
 	}
 
 	.clip-meta {
@@ -417,15 +570,78 @@
 		font-variant-numeric: tabular-nums;
 	}
 
-	.fade-controls {
+	.clip-controls {
 		display: flex;
 		flex-direction: column;
 		gap: 6px;
 	}
 
+	.warp-section {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+	}
+
+	.section-row {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		font-size: 9px;
+	}
+
+	.source-bpm {
+		color: var(--clip-color);
+		font-variant-numeric: tabular-nums;
+	}
+
+	.rev-btn {
+		margin-left: auto;
+		height: 18px;
+		padding: 0 6px;
+		font-size: 9px;
+		letter-spacing: 0.08em;
+		background: var(--bg);
+		border: 1px solid var(--border);
+		color: var(--text-subtle);
+	}
+
+	.rev-btn[aria-pressed='true'] {
+		background: var(--clip-color);
+		border-color: var(--clip-color);
+		color: var(--on-green);
+	}
+
+	.warp-seg {
+		display: grid;
+		grid-template-columns: repeat(4, 1fr);
+		gap: 2px;
+	}
+
+	.warp-btn {
+		height: 18px;
+		padding: 0 2px;
+		font-size: 8px;
+		letter-spacing: 0.04em;
+		background: var(--bg);
+		border: 1px solid var(--border);
+		color: var(--text-subtle);
+	}
+
+	.warp-btn[aria-pressed='true'] {
+		background: var(--green);
+		border-color: var(--green);
+		color: var(--on-green);
+	}
+
+	.fade-controls {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+	}
+
 	.fade-row {
 		display: grid;
-		grid-template-columns: 52px 1fr 34px;
+		grid-template-columns: 48px 1fr 40px;
 		align-items: center;
 		gap: 4px;
 		font-size: 9px;
@@ -450,7 +666,7 @@
 	.spectrum-pane {
 		position: relative;
 		flex: 1;
-		min-width: 200px;
+		min-width: 160px;
 		background: #090909;
 		border: 1px solid var(--border);
 		overflow: hidden;
@@ -480,6 +696,16 @@
 		width: 100%;
 		height: calc(100% - 24px);
 		opacity: 0.85;
+	}
+
+	.wave-zero {
+		stroke: var(--border);
+		stroke-width: 0.4;
+	}
+
+	.clip-warn {
+		color: var(--danger);
+		font-weight: 700;
 	}
 
 	.clip-fade-svg,

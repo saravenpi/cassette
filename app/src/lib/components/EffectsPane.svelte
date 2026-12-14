@@ -13,12 +13,19 @@
 	import { detail } from '$lib/detail.svelte';
 	import { effectDrag } from '$lib/effectDrag.svelte';
 	import { session } from '$lib/session.svelte';
-	import type { EffectKind } from '$lib/wire';
+	import { MASTER_TRACK, type EffectKind } from '$lib/wire';
 
-	const trackIndex = $derived(session.snapshot?.cursor.track ?? 0);
-	const track = $derived(session.snapshot?.tracks[trackIndex] ?? null);
+	const trackIndex = $derived(
+		session.selectedTrack === MASTER_TRACK ? MASTER_TRACK : (session.snapshot?.cursor.track ?? 0)
+	);
+	const isMaster = $derived(trackIndex === MASTER_TRACK);
+	const track = $derived(isMaster ? null : (session.snapshot?.tracks[trackIndex] ?? null));
+	const trackName = $derived(isMaster ? 'Master' : (track?.name ?? 'the selected track'));
+	const effectCount = $derived(
+		isMaster ? (session.snapshot?.masterEffects?.length ?? 0) : (track?.effects.length ?? 0)
+	);
 	const catalog = $derived(session.snapshot?.effectCatalog ?? []);
-	const canAdd = $derived((track?.effects.length ?? 0) < 8);
+	const canAdd = $derived(effectCount < 8);
 
 	onMount(() => {
 		effectDrag.onStart = () => detail.show('devices');
@@ -48,7 +55,7 @@
 	{#if session.snapshot === null}
 		<p class="note">connecting…</p>
 	{:else}
-		<ul class="list" aria-label="Effects: double-click or press Enter to add to {track?.name ?? 'the selected track'}, or drag into the chain">
+		<ul class="list" aria-label="Effects: double-click or press Enter to add to {trackName}, or drag into the chain">
 			{#each catalog as spec (spec.kind)}
 				<li>
 					<button

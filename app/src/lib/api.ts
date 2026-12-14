@@ -57,16 +57,36 @@ export function readSampleWav(path: string): Promise<number[]> {
 	return invoke<number[]>('read_sample_wav', { path });
 }
 
+const CACHE_LIMIT = 128;
+
+function cachedRequest<T>(
+	cache: Map<string, Promise<T>>,
+	key: string,
+	fetchValue: () => Promise<T>
+): Promise<T> {
+	const cached = cache.get(key);
+	if (cached) {
+		cache.delete(key);
+		cache.set(key, cached);
+		return cached;
+	}
+	if (cache.size >= CACHE_LIMIT) {
+		const oldest = cache.keys().next().value;
+		if (oldest !== undefined) cache.delete(oldest);
+	}
+	const request = fetchValue();
+	request.catch(() => {
+		if (cache.get(key) === request) cache.delete(key);
+	});
+	cache.set(key, request);
+	return request;
+}
+
 const waveforms = new Map<string, Promise<Waveform>>();
 
 /** Peaks for a file, cached so a block does not re-read it on every frame. */
 export function loadWaveform(path: string): Promise<Waveform> {
-	const cached = waveforms.get(path);
-	if (cached) return cached;
-	const request = readWaveform(path);
-	request.catch(() => waveforms.delete(path));
-	waveforms.set(path, request);
-	return request;
+	return cachedRequest(waveforms, path, () => readWaveform(path));
 }
 
 /** Ask the user for a project file, or null when they cancel. */
@@ -130,7 +150,7 @@ export function pickExportWav(defaultName?: string): Promise<string | null> {
 	});
 }
 
-/** Write recorded audio bytes to a WAV file in the temporary directory. */
+/** Write recorded audio bytes to a WAV file in the recordings directory. */
 export function saveRecordedSample(name: string, bytes: Uint8Array | number[]): Promise<string> {
 	return invoke<string>('save_recorded_sample', { name, bytes: Array.from(bytes) });
 }
@@ -162,10 +182,5 @@ export function scope(): Promise<number[]> {
 const spectrums = new Map<string, Promise<ClipSpectrum>>();
 
 export function loadSpectrum(path: string): Promise<ClipSpectrum> {
-	const cached = spectrums.get(path);
-	if (cached) return cached;
-	const request = readSpectrum(path);
-	request.catch(() => spectrums.delete(path));
-	spectrums.set(path, request);
-	return request;
+	return cachedRequest(spectrums, path, () => readSpectrum(path));
 }

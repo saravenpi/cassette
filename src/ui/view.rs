@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::models::instrument::{FilterMode, LfoTarget};
-use crate::models::{Arp, EffectKind, LoopRegion, Note, ParamUnit, TrackKind};
+use crate::models::{Arp, EffectKind, LoopRegion, Note, ParamUnit, TrackKind, WarpMode};
 
 /// Session cursor: which block of which track is selected. A block index equal
 /// to the track's block count means "no block", the state a fresh track is in.
@@ -40,6 +40,16 @@ pub struct BlockView {
     pub offset_seconds: f32,
     /// Playback speed of an audio block's material.
     pub rate: f32,
+    #[serde(default)]
+    pub source_bpm: f32,
+    #[serde(default)]
+    pub warp_mode: WarpMode,
+    #[serde(default)]
+    pub gain_db: f32,
+    #[serde(default)]
+    pub transpose_semitones: f32,
+    #[serde(default)]
+    pub reverse: bool,
     #[serde(default)]
     pub fade_in_beats: f32,
     #[serde(default)]
@@ -133,6 +143,9 @@ pub struct TrackView {
     pub solo: bool,
     /// Smoothed meter level.
     pub level: f32,
+    /// Held peak level.
+    #[serde(default)]
+    pub peak: f32,
     /// The track's blocks, in start order.
     pub blocks: Vec<BlockView>,
     /// Index into the frontend's track palette.
@@ -256,6 +269,20 @@ pub struct UiState {
     #[serde(default)]
     pub master_level: f32,
     #[serde(default)]
+    pub master_level_l: f32,
+    #[serde(default)]
+    pub master_level_r: f32,
+    #[serde(default)]
+    pub master_peak_l: f32,
+    #[serde(default)]
+    pub master_peak_r: f32,
+    #[serde(default)]
+    pub master_rms_l: f32,
+    #[serde(default)]
+    pub master_rms_r: f32,
+    #[serde(default)]
+    pub master_correlation: f32,
+    #[serde(default)]
     pub master_effects: Vec<EffectView>,
     #[serde(default)]
     pub missing_samples: Vec<String>,
@@ -292,6 +319,11 @@ mod tests {
             notes: Vec::new(),
             offset_seconds: 0.0,
             rate: 1.0,
+            source_bpm: 0.0,
+            warp_mode: WarpMode::Off,
+            gain_db: 0.0,
+            transpose_semitones: 0.0,
+            reverse: false,
             fade_in_beats: 0.0,
             fade_out_beats: 0.0,
         }
@@ -314,6 +346,7 @@ mod tests {
             muted: false,
             solo: false,
             level: 0.5,
+            peak: 0.5,
             blocks,
             color_index: 0,
             notes_revision: 0,
@@ -381,6 +414,13 @@ mod tests {
             export_progress: None,
             master_volume: 0.85,
             master_level: 0.0,
+            master_level_l: 0.0,
+            master_level_r: 0.0,
+            master_peak_l: 0.0,
+            master_peak_r: 0.0,
+            master_rms_l: 0.0,
+            master_rms_r: 0.0,
+            master_correlation: 1.0,
             master_effects: Vec::new(),
             missing_samples: Vec::new(),
         }

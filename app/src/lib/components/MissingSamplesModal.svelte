@@ -12,7 +12,11 @@
 		return idx > 0 ? path.slice(0, idx) : null;
 	});
 
+	const FOCUSABLE =
+		'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 	let busy = $state(false);
+	let dialogEl = $state<HTMLDivElement | null>(null);
 
 	function fileName(path: string): string {
 		const idx = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
@@ -25,7 +29,7 @@
 		try {
 			const newPath = await pickAudioFile();
 			if (newPath) {
-				await session.dispatch({ relinkSample: { oldPath, newPath } });
+				await session.request({ relinkSample: { oldPath, newPath } });
 			}
 		} finally {
 			busy = false;
@@ -38,7 +42,7 @@
 		try {
 			const target = folder ?? (await pickFolder());
 			if (target) {
-				await session.dispatch({ searchMissingSamples: { folder: target } });
+				await session.request({ searchMissingSamples: { folder: target } });
 			}
 		} finally {
 			busy = false;
@@ -46,11 +50,55 @@
 	}
 
 	function onKeyDown(event: KeyboardEvent): void {
-		if (missingSamplesStore.openState && event.key === 'Escape') {
+		if (!missingSamplesStore.openState) return;
+		if (event.key === 'Escape') {
+			event.preventDefault();
 			event.stopPropagation();
+			event.stopImmediatePropagation();
 			missingSamplesStore.close();
+			return;
+		}
+		if (event.key === 'Tab') {
+			event.stopPropagation();
+			event.stopImmediatePropagation();
+			const focusable = dialogEl
+				? Array.from(dialogEl.querySelectorAll<HTMLElement>(FOCUSABLE))
+				: [];
+			if (focusable.length === 0) {
+				event.preventDefault();
+				dialogEl?.focus();
+				return;
+			}
+			const first = focusable[0];
+			const last = focusable[focusable.length - 1];
+			const active = document.activeElement;
+			if (event.shiftKey) {
+				if (!dialogEl?.contains(active) || active === first) {
+					event.preventDefault();
+					last.focus();
+				}
+			} else if (!dialogEl?.contains(active) || active === last) {
+				event.preventDefault();
+				first.focus();
+			}
 		}
 	}
+
+	$effect(() => {
+		if (!missingSamplesStore.openState) return;
+		const previouslyFocused =
+			document.activeElement instanceof HTMLElement ? document.activeElement : null;
+		const el = dialogEl;
+		if (el) {
+			const first = el.querySelector<HTMLElement>(FOCUSABLE);
+			(first ?? el).focus();
+		}
+		window.addEventListener('keydown', onKeyDown, true);
+		return () => {
+			window.removeEventListener('keydown', onKeyDown, true);
+			previouslyFocused?.focus();
+		};
+	});
 
 	function onBackdropClick(event: MouseEvent): void {
 		if (event.target === event.currentTarget) {
@@ -58,8 +106,6 @@
 		}
 	}
 </script>
-
-<svelte:window onkeydown={onKeyDown} />
 
 {#if missingSamplesStore.openState}
 	<div
@@ -71,7 +117,7 @@
 		onclick={onBackdropClick}
 		onkeydown={onKeyDown}
 	>
-		<div class="modal">
+		<div class="modal" bind:this={dialogEl} tabindex="-1">
 			<header class="head">
 				<div class="title-wrap">
 					<h2 class="title">Missing Samples</h2>
