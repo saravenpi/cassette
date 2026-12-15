@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "cassette"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "anyhow",
  "assert_no_alloc",
@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "cassette-app"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "cassette",
  "crossbeam",

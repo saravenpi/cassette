@@ -706,3 +706,21 @@ Loop points, frame-accurate note starts, and a review pass over v0.9.0.
 
 - Consolidated audio blocks now preserve warp state (`source_bpm` and `WarpMode::Beats`).
 - Removed the unwired `inputMonitoring` toggle from Settings and updated macOS shortcut labels to `Cmd`.
+
+## [0.28.0] - 2026-12-15
+
+### Added
+
+- Parameter Automation Lanes: normalized breakpoint curves with adjustable segment curve tension for Track Volume, Track Pan, 12 built-in Synth parameters (Cutoff, Resonance, Filter Env, Detune, Sub, Osc B, Pulse Width, Glide, LFO Rate/Depth, Decay, Release), and every insert effect parameter. Evaluated lock-free in real-time playback and offline WAV export, persisted in `.cassette` projects, with automatic index remapping on effect reorder/delete, right-click "Show Automation" + colored automation dots on knobs, `AUTO` toggle (`Alt+A` / `Cmd+Shift+A`), and subtle dotted curve previews when closed.
+- Hardware MIDI input via `midir`: port enumeration, hot-plug-safe port connection, Note On/Off, CC (including Sustain pedal CC 64 and All Notes Off CC 120/123), 14-bit Pitch Bend, and a MIDI Input selector in Settings.
+- Low-latency live audio input monitoring: lock-free `cpal` + `rtrb` input stream routed pre-FX through monitored audio tracks (`IN` toggle in TrackHeader).
+- Expanded Utility DSP & dedicated `UtilityView`: 10 parameters (Gain, Stereo Width 0-200%, Balance, Channel Mode Stereo/Left/Right/Swap, Mono toggle, Bass Mono + logarithmic 50-500 Hz 2nd-order Butterworth HPF crossover, Phase Invert L/R, DC offset blocker) with live stereo field and phase correlation visuals, plus stereo WAV export parity tests.
+- Lightweight SVG visualizations for EQ Three, Delay, Reverb, Chorus, Phaser, AutoPan, and BitCrusher, unified track-color accents and dotted-line grids across all effect views, and `pixelarticons` on Sidebar tab buttons.
+- Fast sample chopping and deep timeline zoom: `Alt+Click` quick blade chop with live blade indicator, multi-block `Cmd+E`/`Ctrl+E` split at playhead, `ZOOM_MAX` raised to `4096` with `1/128` and `1/256` subdivisions, viewport-sliced adaptive waveforms, and a horizontally resizable right track-header sidebar with persisted width.
+
+### Fixed
+
+- Added `app/src-tauri/Info.plist` with `NSMicrophoneUsageDescription` so macOS prompts properly for microphone access in bundled builds, surfaced `getUserMedia` permission/device errors in `AudioRecorder`, and guarded against stream leaks if recording stops while permission is pending.
+- Eliminated timeline drag lag and snap-back jitter by caching lane bounds at drag start, switching block positioning to GPU-composited `translate3d`, deferring drag commits cleanly to release, and fixing warped audio trim/waveform window drift in both `Block` and `AudioClipView`.
+- Fixed Utility Left/Right channel mode leaking inverted side signal at Width > 100% and fixed broken log scaling on Bass Mono frequency.
+- Upgraded `AudioClipView` to 60fps interpolated playhead and live `scope()` spectrum playback, themed `EqEightView` by track color with dotted-line grids, and fixed undefined CSS tokens in `FilterView`, `SaturatorView`, and `LimiterView`.
