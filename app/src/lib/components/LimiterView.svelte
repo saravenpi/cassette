@@ -125,6 +125,7 @@
 					label={param.name}
 					value={effect.params[p] ?? param.default}
 					automated={isEffectParamAutomated(session.snapshot?.tracks[index], at, p)}
+					automationColor={accent}
 					onShowAutomation={index === MASTER_TRACK
 						? undefined
 						: () =>

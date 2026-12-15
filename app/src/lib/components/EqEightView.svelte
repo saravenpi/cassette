@@ -18,6 +18,7 @@
 		yToGain,
 		type EqBand
 	} from '$lib/eqEight';
+	import { isEffectParamAutomated } from '$lib/automation';
 	import { specFor } from '$lib/chain';
 	import { trackColor } from '$lib/palette';
 	import { session } from '$lib/session.svelte';
@@ -519,6 +520,14 @@
 							spec={freqSpec}
 							value={currentBand.freq}
 							label="Band {selectedBand + 1} Freq"
+							automated={isEffectParamAutomated(session.snapshot?.tracks[index], at, selectedBand * 4)}
+							automationColor={accentColor}
+							onShowAutomation={index === MASTER_TRACK
+								? undefined
+								: () =>
+										session.showAutomationFor(index, {
+											effectParam: { effectIndex: at, paramIndex: selectedBand * 4 }
+										})}
 							onbegin={() => session.dispatch('checkpoint')}
 							oninput={(val) => session.queueEffectParam(index, at, selectedBand * 4, val)}
 						/>
@@ -551,6 +560,18 @@
 							value={currentBand.gain}
 							disabled={currentBand.type === 0 || currentBand.type === 4 || currentBand.type === 5}
 							label="Band {selectedBand + 1} Gain"
+							automated={isEffectParamAutomated(
+								session.snapshot?.tracks[index],
+								at,
+								selectedBand * 4 + 1
+							)}
+							automationColor={accentColor}
+							onShowAutomation={index === MASTER_TRACK
+								? undefined
+								: () =>
+										session.showAutomationFor(index, {
+											effectParam: { effectIndex: at, paramIndex: selectedBand * 4 + 1 }
+										})}
 							onbegin={() => session.dispatch('checkpoint')}
 							oninput={(val) => session.queueEffectParam(index, at, selectedBand * 4 + 1, val)}
 						/>
@@ -583,6 +604,18 @@
 							spec={qSpec}
 							value={currentBand.q}
 							label="Band {selectedBand + 1} Q"
+							automated={isEffectParamAutomated(
+								session.snapshot?.tracks[index],
+								at,
+								selectedBand * 4 + 2
+							)}
+							automationColor={accentColor}
+							onShowAutomation={index === MASTER_TRACK
+								? undefined
+								: () =>
+										session.showAutomationFor(index, {
+											effectParam: { effectIndex: at, paramIndex: selectedBand * 4 + 2 }
+										})}
 							onbegin={() => session.dispatch('checkpoint')}
 							oninput={(val) => session.queueEffectParam(index, at, selectedBand * 4 + 2, val)}
 						/>

@@ -46,7 +46,7 @@
 	const points = $derived.by((): AutomationPoint[] => {
 		const base = lane?.points ?? [];
 		if (dragPoint === null && dragCurve === null) return base;
-		return base.map((pt, i) => {
+		const mapped = base.map((pt, i) => {
 			if (dragPoint !== null && i === dragPoint.index) {
 				return { ...pt, beat: dragPoint.beat, value: dragPoint.value };
 			}
@@ -55,6 +55,7 @@
 			}
 			return pt;
 		});
+		return dragPoint !== null ? mapped.toSorted((a, b) => a.beat - b.beat) : mapped;
 	});
 
 	const pad = 6;
@@ -122,32 +123,43 @@
 			const delta = (event.clientY - dragCurve.startY) / 80;
 			const curve = Math.max(-1, Math.min(1, dragCurve.startCurve + delta));
 			dragCurve = { ...dragCurve, curve };
-			session.dispatch({
-				setAutomationSegmentCurve: { track: index, target, index: dragCurve.index, curve }
-			});
 			return;
 		}
 		if (dragPoint === null) return;
 		const pos = coordsFromEvent(event);
 		if (!pos) return;
 		dragPoint = { ...dragPoint, beat: pos.beat, value: pos.value };
-		session.dispatch({
-			moveAutomationPoint: {
-				track: index,
-				target,
-				index: dragPoint.index,
-				beat: pos.beat,
-				value: pos.value
-			}
-		});
 	}
 
 	function onPointerUp(event: PointerEvent): void {
 		if (dragPoint === null && dragCurve === null) return;
+		const finishedPoint = dragPoint;
+		const finishedCurve = dragCurve;
 		dragPoint = null;
 		dragCurve = null;
 		if (svgEl?.hasPointerCapture(event.pointerId)) {
 			svgEl.releasePointerCapture(event.pointerId);
+		}
+		if (event.type === 'pointercancel') return;
+		if (finishedPoint !== null) {
+			session.dispatch({
+				moveAutomationPoint: {
+					track: index,
+					target,
+					index: finishedPoint.index,
+					beat: finishedPoint.beat,
+					value: finishedPoint.value
+				}
+			});
+		} else if (finishedCurve !== null) {
+			session.dispatch({
+				setAutomationSegmentCurve: {
+					track: index,
+					target,
+					index: finishedCurve.index,
+					curve: finishedCurve.curve
+				}
+			});
 		}
 	}
 </script>

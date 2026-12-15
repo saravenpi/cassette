@@ -73,6 +73,7 @@ export class AudioRecorder {
 	private sourceNode: MediaStreamAudioSourceNode | null = null;
 	private chunks: Float32Array[] = [];
 	private totalSamples = 0;
+	private startToken = 0;
 	private sessionRef: RecordingSession | null = null;
 
 	constructor(sessionContext?: RecordingSession) {
@@ -101,6 +102,7 @@ export class AudioRecorder {
 
 	async start(trackIndex: number, startBeats: number, deviceId?: string | null): Promise<boolean> {
 		if (this.isRecording) await this.stop();
+		const token = ++this.startToken;
 		this.lastError = null;
 		this.targetTrack = trackIndex;
 		this.startBeats = startBeats;
@@ -118,7 +120,12 @@ export class AudioRecorder {
 				autoGainControl: false
 			};
 			if (deviceId && deviceId !== 'default') audio.deviceId = { ideal: deviceId };
-			this.stream = await navigator.mediaDevices.getUserMedia({ audio });
+			const stream = await navigator.mediaDevices.getUserMedia({ audio });
+			if (token !== this.startToken) {
+				for (const track of stream.getTracks()) track.stop();
+				return false;
+			}
+			this.stream = stream;
 
 			const AudioCtx =
 				typeof window !== 'undefined'
@@ -153,6 +160,7 @@ export class AudioRecorder {
 	}
 
 	async stop(): Promise<RecordedAudio | null> {
+		this.startToken++;
 		if (!this.isRecording && this.chunks.length === 0) {
 			this.cleanup();
 			return null;

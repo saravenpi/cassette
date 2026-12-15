@@ -11,7 +11,7 @@
 		sampleSpectrumSlice,
 		scaleSpectrumBin
 	} from '$lib/eqEight';
-	import { clipWaveformPolygons, waveWindow } from '$lib/geometry';
+	import { clipWaveformPolygons, effectiveBpm, waveWindow } from '$lib/geometry';
 	import { trackColor } from '$lib/palette';
 	import { session } from '$lib/session.svelte';
 	import type { BlockView, ClipSpectrum, TrackView, WarpMode, Waveform } from '$lib/wire';
@@ -74,13 +74,15 @@
 			: 0
 	);
 
+	const waveBpm = $derived(effectiveBpm(bpm, warpMode, sourceBpm));
+
 	const visible = $derived(
 		wave === null
 			? null
 			: waveWindow(
 					block.offsetSeconds,
 					block.lengthBeats,
-					bpm,
+					waveBpm,
 					block.rate,
 					wave.seconds,
 					wave.peaks.length
@@ -168,7 +170,7 @@
 						? Math.max(0, Math.min(1, (beats - block.startBeats) / block.lengthBeats))
 						: 0;
 				const pos = reverse ? 1 - progress : progress;
-				const clipSec = (block.lengthBeats * 60 * block.rate) / Math.max(20, bpm);
+				const clipSec = (block.lengthBeats * 60 * block.rate) / Math.max(20, waveBpm);
 				const currentSec = block.offsetSeconds + pos * clipSec;
 				const fadeGain = clipFadeGain(
 					beats - block.startBeats,
