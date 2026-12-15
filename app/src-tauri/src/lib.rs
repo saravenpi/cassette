@@ -22,6 +22,7 @@ use cassette::app::{App, ClipSpectrum, WAVEFORM_BUCKETS, clip_spectrum, peaks};
 use cassette::core::audio::{AudioDeviceList, AudioInputRecorder, SharedState, list_audio_devices};
 use cassette::core::wav::MAX_DECODED_FRAMES;
 use cassette::events::Event;
+use cassette::input::{MidiInputManager, list_midi_inputs as enumerate_midi_inputs};
 use cassette::ui::view::UiState;
 
 /// One frame at 60 Hz, the fastest the webview can draw.
@@ -35,6 +36,8 @@ type Snapshot = Arc<Mutex<Option<UiState>>>;
 type Commands = Sender<Event>;
 /// Active native audio input recorder state.
 type RecorderState = Arc<Mutex<Option<AudioInputRecorder>>>;
+/// Active hardware MIDI input connection state.
+type MidiState = Arc<Mutex<MidiInputManager>>;
 /// The running engine's shared state, so [`scope`] reads its ring without
 /// waking the engine thread. Replaced when the output device changes.
 type ScopeSource = Arc<Mutex<Option<Arc<SharedState>>>>;
@@ -282,6 +285,30 @@ fn get_audio_devices() -> AudioDeviceList {
     list_audio_devices()
 }
 
+/// List available hardware MIDI input ports on the host.
+#[tauri::command]
+fn list_midi_inputs() -> Vec<String> {
+    enumerate_midi_inputs()
+}
+
+/// Connect to a hardware MIDI input port by name, or disconnect when `None` / `"none"`.
+#[tauri::command]
+fn select_midi_input(
+    port: Option<String>,
+    midi: State<'_, MidiState>,
+    commands: State<'_, Commands>,
+) -> Result<Option<String>, String> {
+    let mut manager = midi
+        .lock()
+        .map_err(|error| format!("cassette: {error}"))?;
+    let tx = commands.inner().clone();
+    manager
+        .connect(port.as_deref(), move |event| {
+            let _ = tx.send(event);
+        })
+        .map_err(|error| format!("cassette: {error:#}"))
+}
+
 /// Start native audio input recording from the chosen input device.
 #[tauri::command]
 fn start_audio_recording(
@@ -342,7 +369,10 @@ async fn stop_audio_recording(
     };
     let (samples, sample_rate) = active.stop();
     if samples.is_empty() {
-        return Err("cassette: recorded audio is empty".into());
+        return Err(
+            "cassette: recorded audio is empty (check microphone permissions in System Settings)"
+                .into(),
+        );
     }
     tauri::async_runtime::spawn_blocking(move || {
         encode_and_save_recording(name, samples, sample_rate)
@@ -539,6 +569,7 @@ pub fn run() {
 
     let snapshot: Snapshot = Arc::new(Mutex::new(None));
     let recorder: RecorderState = Arc::new(Mutex::new(None));
+    let midi_state: MidiState = Arc::new(Mutex::new(MidiInputManager::new()));
     let scope_source: ScopeSource = Arc::new(Mutex::new(None));
     let scope_engine = scope_source.clone();
     let (commands, receiver) = unbounded::<Event>();
@@ -551,6 +582,7 @@ pub fn run() {
         .manage(snapshot)
         .manage(commands)
         .manage(recorder)
+        .manage(midi_state)
         .manage(scope_source)
         .setup(move |_app| {
             std::thread::Builder::new()
@@ -570,6 +602,8 @@ pub fn run() {
             read_sample_wav,
             save_recorded_sample,
             get_audio_devices,
+            list_midi_inputs,
+            select_midi_input,
             start_audio_recording,
             stop_audio_recording,
             scope

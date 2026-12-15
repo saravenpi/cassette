@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { getAudioDevices } from '$lib/api';
+	import { getAudioDevices, listMidiInputs } from '$lib/api';
 	import { session } from '$lib/session.svelte';
 	import { settingsStore, type SettingsTab } from '$lib/settings.svelte';
 	import { updaterStore } from '$lib/updater.svelte';
@@ -12,6 +12,7 @@
 
 	let outputs = $state<string[]>([]);
 	let inputs = $state<string[]>([]);
+	let midiInputs = $state<string[]>([]);
 	let defaultOutput = $state<string | null>(null);
 	let defaultInput = $state<string | null>(null);
 	let loadingDevices = $state(false);
@@ -26,11 +27,15 @@
 	async function refreshDevices(): Promise<void> {
 		loadingDevices = true;
 		try {
-			const list = await getAudioDevices();
+			const [list, midiPorts] = await Promise.all([
+				getAudioDevices(),
+				listMidiInputs().catch(() => [] as string[])
+			]);
 			outputs = list.outputs;
 			inputs = list.inputs;
 			defaultOutput = list.defaultOutput;
 			defaultInput = list.defaultInput;
+			midiInputs = midiPorts;
 		} finally {
 			loadingDevices = false;
 		}
@@ -39,6 +44,7 @@
 	$effect(() => {
 		if (session.snapshot !== null) {
 			settingsStore.syncOutputDevice();
+			settingsStore.syncMidiInput();
 		}
 	});
 
@@ -164,7 +170,7 @@
 
 								<label class="device-card">
 									<span class="device-label">Input Device</span>
-									<span class="desc">Audio track recording source</span>
+									<span class="desc">Audio recording & live monitoring source</span>
 									<select
 										class="select"
 										aria-label="Audio input device"
@@ -176,6 +182,24 @@
 										</option>
 										{#each inputs as dev (dev)}
 											<option value={dev}>{dev}</option>
+										{/each}
+									</select>
+								</label>
+
+								<label class="device-card device-card-full">
+									<span class="device-label">MIDI Input</span>
+									<span class="desc">
+										{settingsStore.midiStatus || 'Hardware MIDI keyboard or controller'}
+									</span>
+									<select
+										class="select"
+										aria-label="MIDI input device"
+										value={settingsStore.midiInput}
+										onchange={(e) => settingsStore.setMidiInput(e.currentTarget.value)}
+									>
+										<option value="none">None (Disconnected)</option>
+										{#each midiInputs as port (port)}
+											<option value={port}>{port}</option>
 										{/each}
 									</select>
 								</label>
@@ -551,6 +575,10 @@
 		padding: 12px;
 		background: var(--surface);
 		border: 1px solid var(--border-subtle);
+	}
+
+	.device-card-full {
+		grid-column: 1 / -1;
 	}
 
 	.device-label {
