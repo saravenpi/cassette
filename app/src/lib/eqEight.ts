@@ -261,3 +261,67 @@ export function computeScopeSpectrum(
 
 	return out;
 }
+
+export function interpolatePlayheadBeats(
+	anchorBeats: number,
+	elapsedSec: number,
+	bpm: number,
+	loopRegion: { startBeats: number; endBeats: number } | null = null
+): number {
+	const dt = Math.max(0, Math.min(0.15, elapsedSec));
+	let beats = anchorBeats + (dt * Math.max(20, bpm)) / 60;
+	if (loopRegion && loopRegion.endBeats > loopRegion.startBeats && beats >= loopRegion.endBeats) {
+		const span = loopRegion.endBeats - loopRegion.startBeats;
+		beats = loopRegion.startBeats + ((beats - loopRegion.startBeats) % span);
+	}
+	return beats;
+}
+
+export function scaleSpectrumBin(value: number, gainDb: number, fadeGain = 1): number {
+	if (value <= 0.001 || fadeGain <= 0.0001) return 0;
+	const fadeDb = fadeGain < 0.9999 ? 20 * Math.log10(fadeGain) : 0;
+	return Math.max(0, Math.min(1, value + (gainDb + fadeDb) / 54));
+}
+
+export function clipFadeGain(
+	elapsedBeats: number,
+	lengthBeats: number,
+	fadeInBeats: number,
+	fadeOutBeats: number
+): number {
+	let gain = 1;
+	if (fadeInBeats > 0 && elapsedBeats < fadeInBeats) {
+		const t = Math.max(0, Math.min(1, elapsedBeats / fadeInBeats));
+		gain *= t * t * (3 - 2 * t);
+	}
+	if (fadeOutBeats > 0 && elapsedBeats > lengthBeats - fadeOutBeats) {
+		const rem = Math.max(0, lengthBeats - elapsedBeats);
+		const t = Math.max(0, Math.min(1, rem / fadeOutBeats));
+		gain *= t * t * (3 - 2 * t);
+	}
+	return gain;
+}
+
+export function sampleSpectrumSlice(
+	slices: readonly (readonly number[])[],
+	fraction: number,
+	bins: number,
+	gainDb: number,
+	fadeGain: number
+): number[] {
+	const count = slices.length;
+	if (count === 0) return new Array<number>(bins).fill(0);
+	const clamped = Math.max(0, Math.min(1, fraction));
+	const pos = clamped * (count - 1);
+	const lo = Math.floor(pos);
+	const hi = Math.min(count - 1, lo + 1);
+	const mix = pos - lo;
+	const a = slices[lo];
+	const b = slices[hi];
+	const out = new Array<number>(bins);
+	for (let i = 0; i < bins; i++) {
+		const raw = (a?.[i] ?? 0) * (1 - mix) + (b?.[i] ?? 0) * mix;
+		out[i] = scaleSpectrumBin(raw, gainDb, fadeGain);
+	}
+	return out;
+}

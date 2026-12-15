@@ -332,6 +332,72 @@ export function waveformPoints(
 	return [...rising, ...falling.reverse()].join(' ');
 }
 
+export interface ClipWaveformOptions {
+	peaks: readonly number[];
+	window: { x: number; width: number };
+	width: number;
+	height: number;
+	linearGain: number;
+	reverse: boolean;
+}
+
+export interface ClipWaveformPolygons {
+	peakPoints: string;
+	rmsPoints: string;
+	clips: boolean;
+}
+
+function peakInRange(peaks: readonly number[], start: number, end: number): number {
+	if (end <= 0 || start >= peaks.length) return 0;
+	const lo = Math.max(0, Math.floor(start));
+	const hi = Math.min(peaks.length, Math.max(lo + 1, Math.ceil(end)));
+	let maxPeak = 0;
+	for (let i = lo; i < hi; i++) {
+		const val = Math.abs(peaks[i]);
+		if (val > maxPeak) maxPeak = val;
+	}
+	return maxPeak;
+}
+
+/**
+ * Peak and RMS SVG polygons for the visible window of an audio clip, applying
+ * gain scaling and optional reversal in pixel coordinates.
+ */
+export function clipWaveformPolygons(opts: ClipWaveformOptions): ClipWaveformPolygons {
+	const { peaks, window, width, height, linearGain, reverse } = opts;
+	if (peaks.length === 0 || window.width <= 0 || width <= 0 || height <= 0) {
+		return { peakPoints: '', rmsPoints: '', clips: false };
+	}
+	const maxSamples = Math.max(64, Math.ceil(width * 2));
+	const samples = Math.max(2, Math.min(maxSamples, Math.ceil(window.width) + 1));
+	const mid = height / 2;
+	const peakTop: string[] = [];
+	const peakBot: string[] = [];
+	const rmsTop: string[] = [];
+	const rmsBot: string[] = [];
+	let clips = false;
+	for (let s = 0; s < samples; s++) {
+		const segA = (s / samples) * window.width;
+		const segB = ((s + 1) / samples) * window.width;
+		const from = reverse ? window.x + window.width - segB : window.x + segA;
+		const to = reverse ? window.x + window.width - segA : window.x + segB;
+		const scaled = peakInRange(peaks, from, to) * linearGain;
+		if (scaled > 1.0) clips = true;
+		const x = ((s / (samples - 1)) * width).toFixed(2);
+		const pAmp = Math.min(1, scaled) * (mid - 1);
+		const rAmp = Math.min(1, scaled * 0.62) * (mid - 2);
+		peakTop.push(`${x},${(mid - pAmp).toFixed(2)}`);
+		peakBot.push(`${x},${(mid + pAmp).toFixed(2)}`);
+		rmsTop.push(`${x},${(mid - rAmp).toFixed(2)}`);
+		rmsBot.push(`${x},${(mid + rAmp).toFixed(2)}`);
+	}
+	return {
+		peakPoints: `${peakTop.join(' ')} ${peakBot.reverse().join(' ')}`,
+		rmsPoints: `${rmsTop.join(' ')} ${rmsBot.reverse().join(' ')}`,
+		clips
+	};
+}
+
 /**
  * An SVG polyline of an ADSR envelope. The three times share the width that the
  * sustain plateau leaves, so a long attack visibly eats the rest of the shape.

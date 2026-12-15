@@ -13,6 +13,7 @@ import {
 	beatsToPx,
 	clampRowHeight,
 	clampZoom,
+	clipWaveformPolygons,
 	envelopePoints,
 	formatCountIn,
 	formatPosition,
@@ -460,5 +461,48 @@ describe('hover hit testing', () => {
 		expect(blockAt([{ ...blocks[0], selected: true }, blocks[1]], 30, 40, 80, 10)).toBe(0);
 		expect(blockAt(blocks, 30, 0, 80, 10)).toBe(null);
 		expect(blockAt(blocks, 100, 40, 80, 10)).toBe(null);
+	});
+});
+
+describe('clipWaveformPolygons', () => {
+	test('maps visible window across pixel width and respects reverse and gain', () => {
+		const peaks = [0.1, 0.2, 0.4, 0.8];
+		const forward = clipWaveformPolygons({
+			peaks,
+			window: { x: 0, width: 3 },
+			width: 100,
+			height: 100,
+			linearGain: 1,
+			reverse: false
+		});
+		const reversed = clipWaveformPolygons({
+			peaks,
+			window: { x: 0, width: 3 },
+			width: 100,
+			height: 100,
+			linearGain: 1,
+			reverse: true
+		});
+		expect(forward.clips).toBe(false);
+		expect(forward.peakPoints).not.toBe(reversed.peakPoints);
+		expect(forward.peakPoints.startsWith('0.00,')).toBe(true);
+		const boosted = clipWaveformPolygons({
+			peaks,
+			window: { x: 0, width: 2 },
+			width: 100,
+			height: 100,
+			linearGain: 2,
+			reverse: false
+		});
+		expect(boosted.clips).toBe(false);
+		const hot = clipWaveformPolygons({
+			peaks,
+			window: { x: 2, width: 2 },
+			width: 100,
+			height: 100,
+			linearGain: 2,
+			reverse: false
+		});
+		expect(hot.clips).toBe(true);
 	});
 });
