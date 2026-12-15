@@ -11,6 +11,7 @@
 	import { menu } from '$lib/menu.svelte';
 	import { session } from '$lib/session.svelte';
 	import type { BlockView, TrackView } from '$lib/wire';
+	import AutomationLane from './AutomationLane.svelte';
 	import Block from './Block.svelte';
 
 	interface Props {
@@ -173,6 +174,13 @@
 			<span class="rec-label">REC</span>
 		</div>
 	{/if}
+	<AutomationLane
+		{track}
+		{index}
+		{width}
+		height={height ?? ROW_HEIGHT}
+		interactive={session.automationOpen}
+	/>
 </div>
 
 <style>

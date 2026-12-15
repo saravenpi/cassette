@@ -655,6 +655,16 @@
 						{/if}
 					</span>
 					<div class="zoom-row">
+						<button
+							type="button"
+							class="zoom auto-toggle"
+							class:active={session.automationOpen}
+							aria-pressed={session.automationOpen}
+							title="Toggle parameter automation lanes"
+							onclick={() => session.toggleAutomation()}
+						>
+							AUTO
+						</button>
 						<span class="zoom-label">Grid {gridLabel}</span>
 						<button class="zoom" aria-label="Zoom out" onclick={() => session.setZoom(-1)}>
 							&minus;
@@ -1247,5 +1257,18 @@
 		box-shadow: 0 0 6px var(--green);
 		z-index: 30;
 		pointer-events: none;
+	}
+
+	.zoom.auto-toggle {
+		width: auto;
+		padding: 0 5px;
+		font-size: 9px;
+		letter-spacing: 0.1em;
+	}
+
+	.zoom.auto-toggle.active {
+		background: var(--green);
+		color: #000000;
+		border-color: var(--green);
 	}
 </style>

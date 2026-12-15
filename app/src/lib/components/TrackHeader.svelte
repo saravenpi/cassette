@@ -5,6 +5,11 @@
 	 * frame by the session, so a drag never floods the engine.
 	 */
 
+	import {
+		automationTargetKey,
+		automationTargetsForTrack,
+		findAutomationLane
+	} from '$lib/automation';
 	import { HEADER_WIDTH, ROW_HEIGHT, meterPercent, rangePercent } from '$lib/geometry';
 	import { trackMenu } from '$lib/menu';
 	import { menu } from '$lib/menu.svelte';
@@ -40,6 +45,12 @@
 	const level = $derived(Math.round(meterPercent(track.level)));
 	const volume = $derived(draggedVolume ?? track.volume);
 	const pan = $derived(draggedPan ?? track.pan);
+	const autoOptions = $derived(
+		automationTargetsForTrack(track, session.snapshot?.effectCatalog ?? [])
+	);
+	const autoTarget = $derived(session.automationTargetFor(index));
+	const autoLane = $derived(findAutomationLane(track, autoTarget));
+	const autoKey = $derived(automationTargetKey(autoTarget));
 
 	$effect(() => {
 		if (draggedVolume !== null && Math.abs(track.volume - draggedVolume) < 0.001) {
@@ -364,6 +375,51 @@
 		/>
 		<span class="meter"><i style="width: {level}%"></i></span>
 	</div>
+	{#if session.automationOpen}
+		<div class="auto-row">
+			<select
+				class="auto-select"
+				aria-label="Automation parameter for {track.name}"
+				value={autoKey}
+				onchange={(event) => {
+					const opt = autoOptions.find((o) => o.key === event.currentTarget.value);
+					if (opt) session.setAutomationTarget(index, opt.target);
+				}}
+			>
+				{#each autoOptions as opt (opt.key)}
+					<option value={opt.key}>{opt.label}</option>
+				{/each}
+			</select>
+			{#if autoLane && autoLane.points.length > 0}
+				<button
+					type="button"
+					class="toggle auto-btn"
+					class:on={autoLane.enabled}
+					aria-pressed={autoLane.enabled}
+					title="Enable or bypass automation lane"
+					onclick={() =>
+						session.dispatch({
+							setAutomationLaneEnabled: {
+								track: index,
+								target: autoTarget,
+								enabled: !autoLane.enabled
+							}
+						})}
+				>
+					ON
+				</button>
+				<button
+					type="button"
+					class="toggle auto-btn"
+					title="Clear automation lane"
+					onclick={() =>
+						session.dispatch({ clearAutomationLane: { track: index, target: autoTarget } })}
+				>
+					×
+				</button>
+			{/if}
+		</div>
+	{/if}
 </div>
 
 <style>
@@ -561,5 +617,37 @@
 
 	.rename-input:focus {
 		outline: 1px solid var(--green);
+	}
+
+	.auto-row {
+		display: flex;
+		align-items: center;
+		gap: 4px;
+		min-width: 0;
+	}
+
+	.auto-select {
+		flex: 1;
+		min-width: 0;
+		height: 20px;
+		padding: 0 4px;
+		font-family: var(--font-mono);
+		font-size: 10px;
+		color: var(--text);
+		background: var(--bg);
+		border: 1px solid var(--border-subtle);
+	}
+
+	.auto-btn {
+		width: auto;
+		min-width: 20px;
+		height: 20px;
+		padding: 0 4px;
+		font-size: 9px;
+	}
+
+	.auto-btn.on {
+		background: var(--fill);
+		color: #000000;
 	}
 </style>

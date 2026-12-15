@@ -42,7 +42,15 @@ import { settingsStore } from './settings.svelte';
 import { menu } from './menu.svelte';
 import { TRACK_PALETTE } from './palette';
 import { trackSelection, type SelectTrackOptions } from './trackSelection.svelte';
-import { MASTER_TRACK, type ArpView, type EffectKind, type EngineEvent, type TrackKind, type UiState } from './wire';
+import {
+	MASTER_TRACK,
+	type ArpView,
+	type AutomationTarget,
+	type EffectKind,
+	type EngineEvent,
+	type TrackKind,
+	type UiState
+} from './wire';
 
 /** A track's voice, as the effects pane edits it. */
 export interface Voice {
@@ -114,7 +122,21 @@ class Session {
 	effectClipboard = $state<EffectClipboard | null>(null);
 	activeView = $state<'timeline' | 'mixer'>('timeline');
 	selectedTrack = $state(0);
+	automationOpen = $state(false);
+	automationTargets = $state<Record<number, AutomationTarget>>({});
 	drag: DragController;
+
+	toggleAutomation(): void {
+		this.automationOpen = !this.automationOpen;
+	}
+
+	automationTargetFor(track: number): AutomationTarget {
+		return this.automationTargets[track] ?? 'trackVolume';
+	}
+
+	setAutomationTarget(track: number, target: AutomationTarget): void {
+		this.automationTargets = { ...this.automationTargets, [track]: target };
+	}
 
 	private errorFrom: 'poll' | 'send' | null = null;
 	private exportActive = false;

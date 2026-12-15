@@ -1,0 +1,149 @@
+import { specFor } from './chain';
+import { beatsToPx } from './geometry';
+import type {
+	AutomationLaneView,
+	AutomationPoint,
+	AutomationTarget,
+	EffectSpecView,
+	ParamSpecView,
+	TrackView
+} from './wire';
+
+export interface AutomationTargetOption {
+	key: string;
+	label: string;
+	target: AutomationTarget;
+	defaultValue: number;
+	spec?: ParamSpecView;
+}
+
+export function automationTargetKey(target: AutomationTarget): string {
+	if (target === 'trackVolume') return 'trackVolume';
+	if (target === 'trackPan') return 'trackPan';
+	return `effect:${target.effectParam.effectIndex}:${target.effectParam.paramIndex}`;
+}
+
+export function automationTargetMatches(a: AutomationTarget, b: AutomationTarget): boolean {
+	return automationTargetKey(a) === automationTargetKey(b);
+}
+
+export function automationTargetsForTrack(
+	track: Pick<TrackView, 'volume' | 'pan' | 'effects'>,
+	catalog: EffectSpecView[]
+): AutomationTargetOption[] {
+	const options: AutomationTargetOption[] = [
+		{
+			key: 'trackVolume',
+			label: 'Volume',
+			target: 'trackVolume',
+			defaultValue: Math.max(0, Math.min(1, track.volume))
+		},
+		{
+			key: 'trackPan',
+			label: 'Pan',
+			target: 'trackPan',
+			defaultValue: Math.max(0, Math.min(1, (track.pan + 1) * 0.5))
+		}
+	];
+	for (let ei = 0; ei < track.effects.length; ei++) {
+		const fx = track.effects[ei];
+		const spec = specFor(catalog, fx.kind);
+		if (!spec) continue;
+		for (let pi = 0; pi < spec.params.length; pi++) {
+			const param = spec.params[pi];
+			const target: AutomationTarget = { effectParam: { effectIndex: ei, paramIndex: pi } };
+			const raw = fx.params[pi] ?? param.default;
+			const span = Math.max(1e-6, param.max - param.min);
+			const defaultValue = Math.max(0, Math.min(1, (raw - param.min) / span));
+			options.push({
+				key: automationTargetKey(target),
+				label: `${fx.name}: ${param.name}`,
+				target,
+				defaultValue,
+				spec: param
+			});
+		}
+	}
+	return options;
+}
+
+export function findAutomationLane(
+	track: Pick<TrackView, 'automationLanes'>,
+	target: AutomationTarget
+): AutomationLaneView | null {
+	const lanes = track.automationLanes ?? [];
+	return lanes.find((lane) => automationTargetMatches(lane.target, target)) ?? null;
+}
+
+function shapeCurve(t: number, curve: number): number {
+	const clamped = Math.max(0, Math.min(1, t));
+	if (Math.abs(curve) < 1e-4) return clamped;
+	if (curve > 0) return Math.pow(clamped, 1 + 4 * curve);
+	return 1 - Math.pow(1 - clamped, 1 - 4 * curve);
+}
+
+export function automationPath(
+	points: AutomationPoint[],
+	width: number,
+	height: number,
+	zoom: number
+): { line: string; area: string } {
+	if (points.length === 0 || width <= 0 || height <= 0) {
+		return { line: '', area: '' };
+	}
+	const pad = 6;
+	const usable = Math.max(1, height - pad * 2);
+	const yFor = (v: number): number => pad + (1 - Math.max(0, Math.min(1, v))) * usable;
+	const coords: [number, number][] = [[0, yFor(points[0].value)]];
+	for (let i = 0; i < points.length; i++) {
+		const a = points[i];
+		const ax = beatsToPx(a.beat, zoom);
+		coords.push([ax, yFor(a.value)]);
+		if (i + 1 >= points.length) continue;
+		const b = points[i + 1];
+		const bx = beatsToPx(b.beat, zoom);
+		if (Math.abs(a.curve) < 1e-3 || bx - ax <= 2) continue;
+		const steps = Math.min(16, Math.max(4, Math.ceil((bx - ax) / 14)));
+		for (let s = 1; s < steps; s++) {
+			const frac = s / steps;
+			const shaped = shapeCurve(frac, a.curve);
+			coords.push([ax + (bx - ax) * frac, yFor(a.value + (b.value - a.value) * shaped)]);
+		}
+	}
+	const last = points[points.length - 1];
+	coords.push([width, yFor(last.value)]);
+	const line = coords
+		.map(([x, y], i) => `${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`)
+		.join(' ');
+	const area = `${line} L ${width.toFixed(1)} ${height.toFixed(1)} L 0 ${height.toFixed(1)} Z`;
+	return { line, area };
+}
+
+export function formatAutomationValue(option: AutomationTargetOption, normalized: number): string {
+	const v = Math.max(0, Math.min(1, normalized));
+	if (option.target === 'trackVolume') {
+		return `${Math.round(v * 100)}%`;
+	}
+	if (option.target === 'trackPan') {
+		const p = Math.round((v * 2 - 1) * 100);
+		if (p === 0) return 'C';
+		return p < 0 ? `${Math.abs(p)}L` : `${p}R`;
+	}
+	const spec = option.spec;
+	if (!spec) return `${Math.round(v * 100)}%`;
+	const native =
+		spec.log && spec.min > 0 && spec.max > spec.min
+			? spec.min * Math.pow(spec.max / spec.min, v)
+			: spec.min + (spec.max - spec.min) * v;
+	if (spec.unit === 'choice' && spec.choices.length > 0) {
+		const idx = Math.max(0, Math.min(spec.choices.length - 1, Math.round(native)));
+		return spec.choices[idx] ?? '';
+	}
+	if (spec.unit === 'hertz') {
+		return native >= 1000 ? `${(native / 1000).toFixed(2)} kHz` : `${Math.round(native)} Hz`;
+	}
+	if (spec.unit === 'decibels') return `${native.toFixed(1)} dB`;
+	if (spec.unit === 'milliseconds') return `${native.toFixed(0)} ms`;
+	if (spec.unit === 'percent') return `${Math.round(native)}%`;
+	return native.toFixed(2);
+}
