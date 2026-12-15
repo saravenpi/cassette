@@ -12,6 +12,7 @@
 	import { moveTarget } from '$lib/chain';
 	import {
 		HEADER_WIDTH,
+		MIN_HEADER_WIDTH,
 		anchoredScroll,
 		MAX_ROW_HEIGHT,
 		MAX_TRACKS,
@@ -22,6 +23,7 @@
 		barsFor,
 		beatsToPx,
 		blockAt,
+		clampHeaderWidth,
 		clampRowHeight,
 		formatPrecise,
 		gridStep,
@@ -46,6 +48,27 @@
 	import TrackLane from './TrackLane.svelte';
 
 	const ROW_KEY_STEP = 8;
+	const HEADER_KEY_STEP = 16;
+	const HEADER_KEY_BIG_STEP = 64;
+	const HEADER_STORAGE_KEY = 'cassette.trackHeaderWidth';
+
+	function loadHeaderWidth(): number {
+		try {
+			const raw = globalThis.localStorage?.getItem(HEADER_STORAGE_KEY) ?? null;
+			const parsed = raw === null ? NaN : Number(raw);
+			return Number.isFinite(parsed) && parsed > 0 ? parsed : HEADER_WIDTH;
+		} catch {
+			return HEADER_WIDTH;
+		}
+	}
+
+	function saveHeaderWidth(next: number): void {
+		try {
+			globalThis.localStorage?.setItem(HEADER_STORAGE_KEY, String(next));
+		} catch {
+			return;
+		}
+	}
 
 	interface TrackReorder {
 		from: number;
@@ -55,7 +78,13 @@
 	}
 
 	let scroller = $state<HTMLDivElement | null>(null);
+	let viewLeft = $state(0);
+	let viewportWidth = $state(0);
 	let trackHeights = $state<Record<number, number>>({});
+	let savedHeaderWidth = $state(loadHeaderWidth());
+	let windowWidth = $state(typeof window === 'undefined' ? 1280 : window.innerWidth);
+	let resizingHeader = $state(false);
+	let cancelHeaderResize: (() => void) | null = null;
 	let trackReorder = $state<TrackReorder | null>(null);
 	let draggedMasterVolume = $state<number | null>(null);
 	const masterVolumeQueue = new KeyedQueue<number>();
@@ -63,6 +92,7 @@
 	let cancelResize: (() => void) | null = null;
 	let hoverFrame = 0;
 	let pointer: { x: number; y: number; free: boolean } | null = null;
+	let altHeld = $state(false);
 	let lastGridDown: { time: number; track: number; x: number; y: number } | null = null;
 
 	const snapshot = $derived(session.snapshot);
@@ -76,6 +106,8 @@
 	const bars = $derived(
 		barsFor(snapshot?.lengthBeats ?? 0, beatsPerBar, snapshot?.bars ?? 0) + TAIL_BARS
 	);
+	const headerWidth = $derived(clampHeaderWidth(savedHeaderWidth, windowWidth));
+	const maxHeaderWidth = $derived(clampHeaderWidth(Infinity, windowWidth));
 	const contentWidth = $derived(beatsToPx(bars * beatsPerBar, session.zoom));
 	const barWidth = $derived(beatsToPx(beatsPerBar, session.zoom));
 	const gridLabel = $derived.by(() => {
@@ -119,7 +151,7 @@
 		if (!(target instanceof Element)) return;
 		if (
 			target.closest(
-				'[data-block], .row-resize-handle, .selection-handle, button, input, .ruler, .corner, .slot'
+				'[data-block], .row-resize-handle, .header-resize-handle, .selection-handle, button, input, .ruler, .corner, .slot'
 			)
 		) {
 			return;
@@ -159,10 +191,23 @@
 		let moved = false;
 		const startX = event.clientX;
 		const startY = event.clientY;
+		const scrollerEl = scroller;
+		const scrollerRect = scrollerEl?.getBoundingClientRect() ?? null;
+		const rowHeights = tracks.map((_, idx) => getHeight(idx));
 
 		const onMove = (e: PointerEvent) => {
 			if (!moved && (Math.abs(e.clientX - startX) > 3 || Math.abs(e.clientY - startY) > 3)) {
 				moved = true;
+			}
+			if (scrollerEl !== null && scrollerRect !== null) {
+				const x = e.clientX - scrollerRect.left + scrollerEl.scrollLeft;
+				const y = e.clientY - scrollerRect.top + scrollerEl.scrollTop - RULER_HEIGHT;
+				const hit = rowAt(y, rowHeights);
+				if (hit !== null) {
+					const curBeats = snapBeats(pxToBeats(x, session.zoom), gridStep(session.zoom), e.altKey);
+					selection.updateDrag(hit.row, curBeats);
+				}
+				return;
 			}
 			const curLane = laneUnder(e.clientX, e.clientY, session.zoom);
 			if (curLane !== null) {
@@ -199,8 +244,16 @@
 		event.preventDefault();
 		event.stopPropagation();
 		selection.beginResize(edge);
+		const scrollerEl = scroller;
+		const scrollerRect = scrollerEl?.getBoundingClientRect() ?? null;
 
 		const onMove = (e: PointerEvent) => {
+			if (scrollerEl !== null && scrollerRect !== null) {
+				const x = e.clientX - scrollerRect.left + scrollerEl.scrollLeft;
+				const beats = snapBeats(pxToBeats(x, session.zoom), gridStep(session.zoom), e.altKey);
+				selection.updateResize(beats);
+				return;
+			}
 			const lane = laneUnder(e.clientX, e.clientY, session.zoom);
 			if (lane !== null) {
 				const beats = snapBeats(lane.beats, gridStep(session.zoom), e.altKey);
@@ -298,6 +351,53 @@
 		trackHeights[index] = ROW_HEIGHT;
 	}
 
+	function setHeaderWidth(next: number): void {
+		const clamped = clampHeaderWidth(next, windowWidth);
+		savedHeaderWidth = clamped;
+		saveHeaderWidth(clamped);
+	}
+
+	function startHeaderResize(event: PointerEvent): void {
+		if (event.button !== 0) return;
+		event.preventDefault();
+		event.stopPropagation();
+		const startX = event.clientX;
+		const initialWidth = headerWidth;
+		cancelHeaderResize?.();
+		resizingHeader = true;
+		const onMove = (e: PointerEvent) => {
+			setHeaderWidth(initialWidth + (startX - e.clientX));
+		};
+		const onEnd = () => {
+			window.removeEventListener('pointermove', onMove);
+			window.removeEventListener('pointerup', onEnd);
+			window.removeEventListener('pointercancel', onEnd);
+			resizingHeader = false;
+			cancelHeaderResize = null;
+		};
+		window.addEventListener('pointermove', onMove);
+		window.addEventListener('pointerup', onEnd);
+		window.addEventListener('pointercancel', onEnd);
+		cancelHeaderResize = onEnd;
+	}
+
+	function onHeaderResizeKey(event: KeyboardEvent): void {
+		const step = event.shiftKey ? HEADER_KEY_BIG_STEP : HEADER_KEY_STEP;
+		let next: number | null = null;
+		if (event.key === 'ArrowLeft') next = headerWidth + step;
+		else if (event.key === 'ArrowRight') next = headerWidth - step;
+		else if (event.key === 'Home') next = MIN_HEADER_WIDTH;
+		else if (event.key === 'End') next = maxHeaderWidth;
+		if (next === null) return;
+		event.preventDefault();
+		event.stopPropagation();
+		setHeaderWidth(next);
+	}
+
+	function resetHeaderWidth(): void {
+		setHeaderWidth(HEADER_WIDTH);
+	}
+
 	function resolveHover(): Hover | null {
 		if (pointer === null || scroller === null) return null;
 		const rect = scroller.getBoundingClientRect();
@@ -328,10 +428,16 @@
 	}
 
 	function trackHover(): void {
+		if (scroller !== null) {
+			const bucket = Math.floor(scroller.scrollLeft / 128) * 128;
+			if (bucket !== viewLeft) viewLeft = bucket;
+		}
 		if (hoverFrame === 0) hoverFrame = requestAnimationFrame(applyHover);
 	}
 
 	function onPointerMove(event: PointerEvent): void {
+		if (session.drag.state !== null) return;
+		altHeld = event.altKey;
 		pointer = { x: event.clientX, y: event.clientY, free: event.altKey };
 		trackHover();
 	}
@@ -363,6 +469,29 @@
 		const listener = (event: WheelEvent) => void onWheel(event);
 		element.addEventListener('wheel', listener, { passive: false });
 		return () => element.removeEventListener('wheel', listener);
+	});
+
+	$effect(() => {
+		const syncAlt = (next: boolean) => {
+			if (altHeld === next) return;
+			altHeld = next;
+			if (pointer !== null && session.drag.state === null) {
+				pointer = { ...pointer, free: next };
+				trackHover();
+			}
+		};
+		const onKey = (event: KeyboardEvent) => {
+			if (event.key === 'Alt') syncAlt(event.type === 'keydown');
+		};
+		const onBlur = () => syncAlt(false);
+		window.addEventListener('keydown', onKey);
+		window.addEventListener('keyup', onKey);
+		window.addEventListener('blur', onBlur);
+		return () => {
+			window.removeEventListener('keydown', onKey);
+			window.removeEventListener('keyup', onKey);
+			window.removeEventListener('blur', onBlur);
+		};
 	});
 
 	function computeTrackDropSlot(clientY: number): number {
@@ -467,6 +596,7 @@
 		cancelAnimationFrame(hoverFrame);
 		flushMasterVolume();
 		cancelResize?.();
+		cancelHeaderResize?.();
 		stopTrackReorder();
 		session.hover = null;
 	});
@@ -482,11 +612,14 @@
 	});
 </script>
 
+<svelte:window bind:innerWidth={windowWidth} />
+
 <section class="timeline">
 	<div
 		class="scroller"
 		role="presentation"
 		bind:this={scroller}
+		bind:clientWidth={viewportWidth}
 		onpointermove={onPointerMove}
 		onpointerleave={onPointerLeave}
 		onscroll={trackHover}
@@ -494,12 +627,26 @@
 		<div
 			class="grid"
 			role="presentation"
-			style="width: {HEADER_WIDTH + contentWidth}px"
+			style="width: {headerWidth + contentWidth}px"
 			onpointerdown={onGridPointerDown}
 		>
 			<div class="row ruler-row" style="height: {RULER_HEIGHT}px">
 				<Ruler pxPerBeat={session.zoom} {beatsPerBar} {bars} width={contentWidth} />
-				<div class="corner" style="width: {HEADER_WIDTH}px">
+				<div class="corner" style="width: {headerWidth}px">
+					<div
+						class="header-resize-handle"
+						class:active={resizingHeader}
+						role="slider"
+						aria-orientation="horizontal"
+						aria-label="Resize track headers"
+						aria-valuemin={MIN_HEADER_WIDTH}
+						aria-valuemax={maxHeaderWidth}
+						aria-valuenow={headerWidth}
+						tabindex="0"
+						onpointerdown={startHeaderResize}
+						onkeydown={onHeaderResizeKey}
+						ondblclick={resetHeaderWidth}
+					></div>
 					<span class="hover-at">
 						{#if selRange !== null}
 							{formatRangeLength(rangeLength(selRange), beatsPerBar)}
@@ -521,8 +668,23 @@
 			{#each tracks as track, index (index)}
 				{@const trackHeight = getHeight(index)}
 				<div class="row track-row" style="height: {trackHeight}px">
-					<TrackLane {track} {index} width={contentWidth} {barWidth} height={trackHeight} />
-					<div class="slot" style="width: {HEADER_WIDTH}px">
+					<TrackLane
+						{track}
+						{index}
+						width={contentWidth}
+						{barWidth}
+						height={trackHeight}
+						{viewLeft}
+						viewWidth={viewportWidth}
+					/>
+					<div class="slot" style="width: {headerWidth}px">
+						<div
+							class="header-resize-handle"
+							class:active={resizingHeader}
+							aria-hidden="true"
+							onpointerdown={startHeaderResize}
+							ondblclick={resetHeaderWidth}
+						></div>
 						<TrackHeader
 							{track}
 							{index}
@@ -549,7 +711,14 @@
 
 			<div class="row add-track-row" role="presentation" oncontextmenu={onEmptySpaceContextMenu}>
 				<div class="empty-lane" style="width: {contentWidth}px"></div>
-				<div class="slot add-slot" style="width: {HEADER_WIDTH}px">
+				<div class="slot add-slot" style="width: {headerWidth}px">
+					<div
+						class="header-resize-handle"
+						class:active={resizingHeader}
+						aria-hidden="true"
+						onpointerdown={startHeaderResize}
+						ondblclick={resetHeaderWidth}
+					></div>
 					<button
 						type="button"
 						class="add-track-btn"
@@ -578,11 +747,18 @@
 				>
 					<div class="master-bus-line"></div>
 				</div>
-				<div class="slot" style="width: {HEADER_WIDTH}px">
+				<div class="slot" style="width: {headerWidth}px">
+					<div
+						class="header-resize-handle"
+						class:active={resizingHeader}
+						aria-hidden="true"
+						onpointerdown={startHeaderResize}
+						ondblclick={resetHeaderWidth}
+					></div>
 					<div
 						class="master-head"
 						class:selected={masterSelected}
-						style="width: {HEADER_WIDTH}px; height: {ROW_HEIGHT}px"
+						style="width: {headerWidth}px; height: {ROW_HEIGHT}px"
 					>
 						<div class="master-top">
 							<button
@@ -634,7 +810,7 @@
 
 			<div
 				class="empty-space"
-				style="width: {HEADER_WIDTH + contentWidth}px"
+				style="width: {headerWidth + contentWidth}px"
 				role="presentation"
 				oncontextmenu={onEmptySpaceContextMenu}
 			></div>
@@ -665,7 +841,7 @@
 			{#if trackDragSeamTop !== null}
 				<div
 					class="track-drag-seam"
-					style="top: {trackDragSeamTop - 1}px; width: {HEADER_WIDTH + contentWidth}px"
+					style="top: {trackDragSeamTop - 1}px; width: {headerWidth + contentWidth}px"
 					aria-hidden="true"
 				></div>
 			{/if}
@@ -677,9 +853,10 @@
 				top={RULER_HEIGHT}
 			/>
 
-			{#if session.hover !== null}
+			{#if session.hover !== null && session.drag.state === null}
 				<div
 					class="hover-line"
+					class:blade={altHeld && session.hover.block !== null}
 					style="transform: translate3d({beatsToPx(session.hover.beats, session.zoom)}px, 0, 0); top: {RULER_HEIGHT}px; height: calc(100% - {RULER_HEIGHT}px)"
 				></div>
 			{/if}
@@ -743,6 +920,42 @@
 		display: flex;
 	}
 
+	.slot > :global(.head) {
+		width: 100% !important;
+		min-width: 0;
+	}
+
+	.header-resize-handle {
+		position: absolute;
+		top: 0;
+		bottom: 0;
+		left: -3px;
+		width: 6px;
+		cursor: col-resize;
+		z-index: 25;
+	}
+
+	.header-resize-handle::after {
+		content: '';
+		position: absolute;
+		top: 0;
+		bottom: 0;
+		left: 2px;
+		width: 2px;
+		background: transparent;
+		transition: background 0.12s ease;
+	}
+
+	.header-resize-handle:hover::after,
+	.header-resize-handle:focus-visible::after,
+	.header-resize-handle.active::after {
+		background: var(--accent, var(--green));
+	}
+
+	.header-resize-handle:focus-visible {
+		outline: none;
+	}
+
 	.hover-at {
 		min-height: 16px;
 		font-size: 13px;
@@ -759,6 +972,11 @@
 		pointer-events: none;
 		z-index: 2;
 		will-change: transform;
+	}
+
+	.hover-line.blade {
+		border-left: 1px solid var(--accent, var(--green));
+		z-index: 4;
 	}
 
 	.zoom-row {

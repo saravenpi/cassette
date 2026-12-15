@@ -8,13 +8,17 @@
 	 */
 
 	import { loadWaveform } from '$lib/api';
-	import { beatUnder, blockMenu } from '$lib/menu';
+	import { beatUnder, blockMenu, splitPoint } from '$lib/menu';
 	import { menu } from '$lib/menu.svelte';
 	import {
 		MIN_BLOCK_PX,
 		beatsToPx,
+		downsamplePeaks,
+		effectiveBpm,
 		gridStep,
+		materialPerBeat,
 		pxToBeats,
+		visibleBlockSlice,
 		waveWindow,
 		waveformPoints
 	} from '$lib/geometry';
@@ -27,6 +31,7 @@
 	import type { BlockView, Waveform } from '$lib/wire';
 
 	const WAVE_HEIGHT = 16;
+	const MAX_DRAG_WAVE_BUCKETS = 2048;
 
 	interface Props {
 		block: BlockView;
@@ -36,9 +41,21 @@
 		lengthBeats: number;
 		dragging: boolean;
 		colorIndex: number;
+		viewLeft?: number;
+		viewWidth?: number;
 	}
 
-	let { block, track, index, startBeats, lengthBeats, dragging, colorIndex }: Props = $props();
+	let {
+		block,
+		track,
+		index,
+		startBeats,
+		lengthBeats,
+		dragging,
+		colorIndex,
+		viewLeft = 0,
+		viewWidth = 0
+	}: Props = $props();
 
 	let wave = $state<Waveform | null>(null);
 	const fillColor = $derived(trackColor(colorIndex));
@@ -73,19 +90,56 @@
 	);
 	const offsetSeconds = $derived(
 		editing === 'trim'
-			? block.offsetSeconds + ((startBeats - block.startBeats) * 60 * block.rate) / bpm
+			? Math.max(
+					0,
+					block.offsetSeconds +
+						(startBeats - block.startBeats) *
+							materialPerBeat(bpm, block.rate, block.warpMode, block.sourceBpm)
+				)
 			: block.offsetSeconds
 	);
 	const stretched = $derived(block.kind === 'audio' && Math.abs(rate - 1) > 0.001);
+	const waveBpm = $derived(effectiveBpm(bpm, block.warpMode, block.sourceBpm));
+	const fastWave = $derived(editing === 'trim' || editing === 'resize' || editing === 'stretch');
+	const cachedWave = $derived.by(() => {
+		if (wave === null) return null;
+		const peaks = downsamplePeaks(wave.peaks, MAX_DRAG_WAVE_BUCKETS);
+		return { buckets: peaks.length, points: waveformPoints(peaks, WAVE_HEIGHT) };
+	});
+	const waveSlice = $derived(
+		fastWave
+			? { leftPx: 0, widthPx: width, startRatio: 0, endRatio: 1 }
+			: visibleBlockSlice(left, width, viewLeft, viewWidth)
+	);
+	const sliceOffsetSeconds = $derived(
+		waveSlice === null
+			? offsetSeconds
+			: offsetSeconds +
+					waveSlice.startRatio *
+						lengthBeats *
+						materialPerBeat(bpm, rate, block.warpMode, block.sourceBpm)
+	);
+	const sliceLengthBeats = $derived(
+		waveSlice === null ? 0 : (waveSlice.endRatio - waveSlice.startRatio) * lengthBeats
+	);
 	const visible = $derived(
-		wave === null
+		wave === null || waveSlice === null
 			? null
-			: waveWindow(offsetSeconds, lengthBeats, bpm, rate, wave.seconds, wave.peaks.length)
+			: waveWindow(
+					sliceOffsetSeconds,
+					sliceLengthBeats,
+					waveBpm,
+					rate,
+					wave.seconds,
+					fastWave && cachedWave !== null ? cachedWave.buckets : wave.peaks.length
+				)
 	);
 	const wavePoints = $derived(
-		wave === null || visible === null
+		wave === null || visible === null || waveSlice === null
 			? ''
-			: waveformPoints(wave.peaks, WAVE_HEIGHT, visible, width)
+			: fastWave && cachedWave !== null
+				? cachedWave.points
+				: waveformPoints(wave.peaks, WAVE_HEIGHT, visible, waveSlice.widthPx)
 	);
 	const fadeInBeats = $derived(
 		editing === 'fade-in' && session.drag.state !== null
@@ -146,10 +200,25 @@
 		}
 		const element = event.currentTarget;
 		if (!(element instanceof HTMLElement)) return;
-		const grab = pxToBeats(event.clientX - element.getBoundingClientRect().left, session.zoom);
+		const offsetPx = event.clientX - element.getBoundingClientRect().left;
+		const grab = pxToBeats(offsetPx, session.zoom);
+		const onClick = event.altKey
+			? () => {
+					const cut = splitPoint(
+						block,
+						beatUnder(block.startBeats, offsetPx, session.zoom),
+						gridStep(session.zoom),
+						true
+					);
+					if (cut !== null) {
+						session.dispatch({ splitBlock: { track, block: index, atBeats: cut } });
+					}
+				}
+			: undefined;
+		const moveOptions = { clientX: event.clientX, clientY: event.clientY, onClick };
 		selection.clear();
 		if (block.selected && session.blockGroup.length > 1) {
-			session.drag.beginMove(track, index, block, grab);
+			session.drag.beginMove(track, index, block, grab, moveOptions);
 			return;
 		}
 		session.dispatch({ selectBlock: { track, block: index } });
@@ -159,7 +228,7 @@
 		} else {
 			detail.showClip();
 		}
-		session.drag.beginMove(track, index, block, grab);
+		session.drag.beginMove(track, index, block, grab, moveOptions);
 	}
 
 	function onFadeInPointerDown(event: PointerEvent): void {
@@ -242,7 +311,8 @@
 				at,
 				gridStep(session.zoom),
 				event.altKey,
-				selectedBlocks(session.snapshot?.tracks ?? []).map(({ track: t, block: b }) => ({ track: t, block: b }))
+				selectedBlocks(session.snapshot?.tracks ?? []).map(({ track: t, block: b }) => ({ track: t, block: b })),
+				session.snapshot?.transportPositionBeats
 			)
 		);
 	}
@@ -258,14 +328,15 @@
 	aria-label={invalidNotice}
 	data-block={index}
 	data-block-track={track}
-	style="left: {left}px; width: {width}px; --fill: {fillColor}"
+	style="transform: translate3d({left}px, 0, 0); width: {width}px; --fill: {fillColor}"
 	onpointerdown={onPointerDown}
 	ondblclick={onDoubleClick}
 	oncontextmenu={onContextMenu}
 >
-	{#if block.kind === 'audio' && wave !== null && visible !== null && wavePoints !== ''}
+	{#if block.kind === 'audio' && wave !== null && visible !== null && waveSlice !== null && wavePoints !== ''}
 		<svg
 			class="wave"
+			style="left: {waveSlice.leftPx}px; width: {waveSlice.widthPx}px"
 			viewBox="{visible.x} 0 {visible.width} {WAVE_HEIGHT}"
 			preserveAspectRatio="none"
 			aria-hidden="true"
@@ -379,6 +450,7 @@
 <style>
 	.block {
 		position: absolute;
+		left: 0;
 		top: 2px;
 		bottom: 2px;
 		height: calc(100% - 4px);
@@ -403,6 +475,7 @@
 	.block.dragging {
 		opacity: 0.7;
 		cursor: grabbing;
+		will-change: transform;
 	}
 
 	.block.invalid-drop {

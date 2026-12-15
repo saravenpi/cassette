@@ -134,7 +134,6 @@
       "app/src/lib/audioRecording.test.ts": 1,
       "app/src/lib/components/PianoRoll.svelte": 1,
       "app/src/lib/components/TrackHeader.svelte": 1,
-      "app/src/lib/drag.svelte.ts": 1,
       "app/src/lib/keyboard.ts": 1,
       "app/src/lib/noteCache.ts": 1,
       "app/src/lib/session.svelte.ts": 1,
