@@ -69,7 +69,8 @@ type LocalIntent =
 	| 'saveAs'
 	| 'open'
 	| 'recolorTrack'
-	| 'consolidate';
+	| 'consolidate'
+	| 'toggleAutomation';
 
 /**
  * The minus and equals keys already nudge the volume, so the zoom pair sits on
@@ -154,7 +155,7 @@ export function isChord(event: KeyboardEvent): boolean {
 
 /** The MIDI pitch a keypress plays, or null for a chord or a key that is not a note. */
 export function noteFor(event: KeyboardEvent, octave: number): number | null {
-	return isChord(event) ? null : pitchFor(event.code, octave);
+	return isChord(event) || event.altKey ? null : pitchFor(event.code, octave);
 }
 
 /** Whether holding the key down should fire this intent again. */
@@ -170,8 +171,12 @@ export function localFor(event: KeyboardEvent, renaming: boolean): LocalIntent |
 	if (event.altKey && !event.ctrlKey && !event.metaKey && event.code === 'KeyC') {
 		return 'recolorTrack';
 	}
+	if (event.altKey && !event.ctrlKey && !event.metaKey && event.code === 'KeyA') {
+		return 'toggleAutomation';
+	}
 	if (isChord(event)) {
 		if (event.code === 'KeyS') return event.shiftKey ? 'saveAs' : 'save';
+		if (event.code === 'KeyA' && event.shiftKey) return 'toggleAutomation';
 		return CHORDS[event.code] ?? null;
 	}
 	if (event.shiftKey && event.code === 'Equal') return 'zoomIn';

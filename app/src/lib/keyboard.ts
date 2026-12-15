@@ -47,6 +47,7 @@ interface KeyboardHost {
 	duplicateEffect?(track?: number, index?: number): void;
 	deselectEffect?(): void;
 	openTrackRecolor?(): void;
+	toggleAutomation?(): void;
 }
 
 /** Controls that keep Shift+Tab for moving focus back, so the keymap leaves it to them. */
@@ -135,6 +136,8 @@ export function attachKeyboard(host: KeyboardHost): () => void {
 				}
 			} else if (local === 'toggleDetail') {
 				if (!event.repeat) host.toggleDetail();
+			} else if (local === 'toggleAutomation') {
+				if (!event.repeat) host.toggleAutomation?.();
 			} else if (local === 'quantize') {
 				if (!event.repeat) host.quantizeSelected();
 			} else if (local === 'save') {

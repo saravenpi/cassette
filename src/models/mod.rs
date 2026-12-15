@@ -11,7 +11,7 @@ pub mod track;
 pub use arp::{Arp, ArpRate, ArpStyle, arpeggiate};
 pub use automation::{
     AutomationLane, AutomationPoint, AutomationTarget, MAX_AUTOMATION_LANES, MAX_AUTOMATION_POINTS,
-    evaluate_points, normalized_to_pan,
+    SynthParam, evaluate_points, normalized_to_pan,
 };
 pub use effect::{Effect, EffectChain, EffectKind, MAX_EFFECTS, MAX_PARAMS, ParamSpec, ParamUnit};
 pub use instrument::{Instrument, Waveform};

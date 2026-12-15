@@ -138,6 +138,11 @@ class Session {
 		this.automationTargets = { ...this.automationTargets, [track]: target };
 	}
 
+	showAutomationFor(track: number, target: AutomationTarget): void {
+		this.automationTargets = { ...this.automationTargets, [track]: target };
+		this.automationOpen = true;
+	}
+
 	private errorFrom: 'poll' | 'send' | null = null;
 	private exportActive = false;
 	private lastExport: string | null = null;

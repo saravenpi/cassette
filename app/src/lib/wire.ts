@@ -125,9 +125,24 @@ export interface ArpView {
 }
 
 /** Which parameter on a track an automation lane modulates. */
+export type SynthParam =
+	| 'cutoff'
+	| 'resonance'
+	| 'filterEnv'
+	| 'detune'
+	| 'sub'
+	| 'osc2Level'
+	| 'pulseWidth'
+	| 'glide'
+	| 'lfoRate'
+	| 'lfoDepth'
+	| 'decay'
+	| 'release';
+
 export type AutomationTarget =
 	| 'trackVolume'
 	| 'trackPan'
+	| { synthParam: { param: SynthParam } }
 	| { effectParam: { effectIndex: number; paramIndex: number } };
 
 /** One breakpoint on an automation curve; `value` is normalized `0..=1`, `curve` is `-1..=1`. */

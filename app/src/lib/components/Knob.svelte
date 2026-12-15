@@ -12,6 +12,7 @@
 	import { onDestroy } from 'svelte';
 
 	import { arcPath, clampParam, dragParam, formatParam, pointerAt, speakParam, stepParam, toNormal, type StepSize } from '$lib/knob';
+	import { menu } from '$lib/menu.svelte';
 	import type { ParamSpecView } from '$lib/wire';
 
 	const SIZE = 40;
@@ -25,11 +26,24 @@
 		value: number;
 		label: string;
 		disabled?: boolean;
+		automated?: boolean;
+		automationColor?: string;
+		onShowAutomation?: () => void;
 		onbegin: () => void;
 		oninput: (value: number) => void;
 	}
 
-	let { spec, value, label, disabled = false, onbegin, oninput }: Props = $props();
+	let {
+		spec,
+		value,
+		label,
+		disabled = false,
+		automated = false,
+		automationColor = 'var(--green)',
+		onShowAutomation,
+		onbegin,
+		oninput
+	}: Props = $props();
 
 	let local = $state<number | null>(null);
 	let dragging = $state(false);
@@ -135,7 +149,19 @@
 	}
 </script>
 
-<div class="knob" class:disabled role="group" aria-label={label} ondblclick={onDoubleClick}>
+<div
+	class="knob"
+	class:disabled
+	role="group"
+	aria-label={label}
+	ondblclick={onDoubleClick}
+	oncontextmenu={(event) => {
+		if (!onShowAutomation) return;
+		event.preventDefault();
+		event.stopPropagation();
+		menu.open(event.clientX, event.clientY, [{ kind: 'action', label: 'Show Automation', run: onShowAutomation }]);
+	}}
+>
 	<span class="name" aria-hidden="true">{spec.name}</span>
 	<div
 		class="dial"
@@ -160,86 +186,25 @@
 			<path class="track" d={track} />
 			<path class="value" d={arcPath(CENTER, CENTER, RADIUS, 0, position)} />
 			<line class="pointer" x1={CENTER} y1={CENTER} x2={tip.x} y2={tip.y} />
+			{#if automated}
+				<circle cx={SIZE - 5} cy={5} r={2.5} fill={automationColor} />
+			{/if}
 		</svg>
 	</div>
 	<span class="readout" aria-hidden="true">{formatParam(shown, spec)}</span>
 </div>
 
 <style>
-	.knob {
-		display: flex;
-		flex-direction: column;
-		align-items: center;
-		gap: 4px;
-		width: 64px;
-		flex: none;
-	}
-
-	.name {
-		max-width: 100%;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-		font-size: 9px;
-		letter-spacing: 0.14em;
-		text-transform: uppercase;
-		color: var(--text-subtle);
-	}
-
-	.dial {
-		display: flex;
-		width: 44px;
-		height: 44px;
-		align-items: center;
-		justify-content: center;
-		background: var(--bg);
-		box-shadow: inset 0 0 0 1px var(--border-subtle);
-		cursor: ns-resize;
-		touch-action: none;
-		user-select: none;
-	}
-
-	.dial:hover,
-	.dial.dragging {
-		box-shadow: inset 0 0 0 1px var(--border);
-	}
-
-	.dial:focus-visible {
-		outline-offset: 1px;
-	}
-
-	.track,
-	.value {
-		fill: none;
-		stroke-width: 3;
-		stroke-linecap: butt;
-	}
-
-	.track {
-		stroke: var(--border);
-	}
-
-	.value {
-		stroke: var(--green);
-	}
-
-	.pointer {
-		stroke: var(--text);
-		stroke-width: 1.5;
-	}
-
-	.readout {
-		font-size: 10px;
-		color: var(--text);
-		font-variant-numeric: tabular-nums;
-		white-space: nowrap;
-	}
-
-	.disabled .value {
-		stroke: var(--dim);
-	}
-
-	.disabled .dial {
-		cursor: default;
-	}
+	.knob { display: flex; flex-direction: column; align-items: center; gap: 4px; width: 64px; flex: none; }
+	.name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 9px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--text-subtle); }
+	.dial { display: flex; width: 44px; height: 44px; align-items: center; justify-content: center; background: var(--bg); box-shadow: inset 0 0 0 1px var(--border-subtle); cursor: ns-resize; touch-action: none; user-select: none; }
+	.dial:hover, .dial.dragging { box-shadow: inset 0 0 0 1px var(--border); }
+	.dial:focus-visible { outline-offset: 1px; }
+	.track, .value { fill: none; stroke-width: 3; stroke-linecap: butt; }
+	.track { stroke: var(--border); }
+	.value { stroke: var(--green); }
+	.pointer { stroke: var(--text); stroke-width: 1.5; }
+	.readout { font-size: 10px; color: var(--text); font-variant-numeric: tabular-nums; white-space: nowrap; }
+	.disabled .value { stroke: var(--dim); }
+	.disabled .dial { cursor: default; }
 </style>

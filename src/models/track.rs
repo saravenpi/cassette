@@ -704,7 +704,9 @@ impl Track {
         let effects = &self.effects;
         self.automation_lanes.retain(|lane| {
             let ok = match lane.target {
-                AutomationTarget::TrackVolume | AutomationTarget::TrackPan => true,
+                AutomationTarget::TrackVolume
+                | AutomationTarget::TrackPan
+                | AutomationTarget::SynthParam { .. } => true,
                 AutomationTarget::EffectParam {
                     effect_index,
                     param_index,

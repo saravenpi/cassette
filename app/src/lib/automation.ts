@@ -6,8 +6,24 @@ import type {
 	AutomationTarget,
 	EffectSpecView,
 	ParamSpecView,
+	SynthParam,
 	TrackView
 } from './wire';
+
+const SYNTH_AUTOMATION_SPECS: { param: SynthParam; label: string; spec: ParamSpecView }[] = [
+	{ param: 'cutoff', label: 'Synth: Cutoff', spec: { name: 'Cutoff', min: 20, max: 20000, default: 20000, unit: 'hertz', log: true, choices: [] } },
+	{ param: 'resonance', label: 'Synth: Resonance', spec: { name: 'Resonance', min: 0, max: 100, default: 0, unit: 'percent', log: false, choices: [] } },
+	{ param: 'filterEnv', label: 'Synth: Filter Env', spec: { name: 'Filter Env', min: 0, max: 8, default: 0, unit: 'ratio', log: false, choices: [] } },
+	{ param: 'detune', label: 'Synth: Detune', spec: { name: 'Detune', min: 0, max: 100, default: 0, unit: 'percent', log: false, choices: [] } },
+	{ param: 'sub', label: 'Synth: Sub', spec: { name: 'Sub', min: 0, max: 100, default: 0, unit: 'percent', log: false, choices: [] } },
+	{ param: 'osc2Level', label: 'Synth: Osc B', spec: { name: 'Osc B', min: 0, max: 100, default: 0, unit: 'percent', log: false, choices: [] } },
+	{ param: 'pulseWidth', label: 'Synth: Pulse Width', spec: { name: 'Pulse Width', min: 5, max: 95, default: 25, unit: 'percent', log: false, choices: [] } },
+	{ param: 'glide', label: 'Synth: Glide', spec: { name: 'Glide', min: 0, max: 1000, default: 0, unit: 'milliseconds', log: false, choices: [] } },
+	{ param: 'lfoRate', label: 'Synth: LFO Rate', spec: { name: 'LFO Rate', min: 0.1, max: 20, default: 1, unit: 'hertz', log: true, choices: [] } },
+	{ param: 'lfoDepth', label: 'Synth: LFO Depth', spec: { name: 'LFO Depth', min: 0, max: 100, default: 0, unit: 'percent', log: false, choices: [] } },
+	{ param: 'decay', label: 'Synth: Decay', spec: { name: 'Decay', min: 1, max: 2000, default: 100, unit: 'milliseconds', log: false, choices: [] } },
+	{ param: 'release', label: 'Synth: Release', spec: { name: 'Release', min: 1, max: 4000, default: 100, unit: 'milliseconds', log: false, choices: [] } }
+];
 
 export interface AutomationTargetOption {
 	key: string;
@@ -20,6 +36,7 @@ export interface AutomationTargetOption {
 export function automationTargetKey(target: AutomationTarget): string {
 	if (target === 'trackVolume') return 'trackVolume';
 	if (target === 'trackPan') return 'trackPan';
+	if ('synthParam' in target) return `synth:${target.synthParam.param}`;
 	return `effect:${target.effectParam.effectIndex}:${target.effectParam.paramIndex}`;
 }
 
@@ -28,7 +45,7 @@ export function automationTargetMatches(a: AutomationTarget, b: AutomationTarget
 }
 
 export function automationTargetsForTrack(
-	track: Pick<TrackView, 'volume' | 'pan' | 'effects'>,
+	track: Pick<TrackView, 'volume' | 'pan' | 'effects'> & { kind?: 'midi' | 'audio' },
 	catalog: EffectSpecView[]
 ): AutomationTargetOption[] {
 	const options: AutomationTargetOption[] = [
@@ -45,6 +62,18 @@ export function automationTargetsForTrack(
 			defaultValue: Math.max(0, Math.min(1, (track.pan + 1) * 0.5))
 		}
 	];
+	if (track.kind === 'midi') {
+		for (const entry of SYNTH_AUTOMATION_SPECS) {
+			const target: AutomationTarget = { synthParam: { param: entry.param } };
+			options.push({
+				key: automationTargetKey(target),
+				label: entry.label,
+				target,
+				defaultValue: 0.5,
+				spec: entry.spec
+			});
+		}
+	}
 	for (let ei = 0; ei < track.effects.length; ei++) {
 		const fx = track.effects[ei];
 		const spec = specFor(catalog, fx.kind);

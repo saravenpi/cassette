@@ -983,6 +983,7 @@ struct TrackVoices {
     sample: SamplePlayer,
     stretcher: ComplexStretcher,
     effects: TrackEffects,
+    base_instrument: Instrument,
     instrument: Instrument,
     rates: EnvRates,
     volume: f32,
@@ -1005,6 +1006,7 @@ impl TrackVoices {
             sample: SamplePlayer::IDLE,
             stretcher: ComplexStretcher::new(sample_rate as u32),
             effects: TrackEffects::new(sample_rate),
+            base_instrument: instrument,
             instrument,
             rates: EnvRates::from(&instrument, sample_rate),
             volume: 0.8,
@@ -1022,6 +1024,7 @@ impl TrackVoices {
     }
 
     fn set_instrument(&mut self, instrument: Instrument, sample_rate: f32) {
+        self.base_instrument = instrument;
         self.instrument = instrument;
         self.rates = EnvRates::from(&instrument, sample_rate);
         for voice in &mut self.voices {
@@ -1333,6 +1336,31 @@ impl SynthEngine {
             return;
         }
         self.tracks[track].effects.apply_automation(automation, beat);
+    }
+
+    /// Apply synth voice parameter automation for one track at `beat`.
+    pub fn apply_track_synth_automation(
+        &mut self,
+        track: usize,
+        automation: Option<&MirroredAutomation>,
+        beat: f32,
+    ) {
+        if track >= MAX_TRACKS {
+            return;
+        }
+        let t = &mut self.tracks[track];
+        let mut inst = t.base_instrument;
+        if let Some(auto) = automation {
+            for lane in &auto.lanes {
+                if let crate::models::AutomationTarget::SynthParam { param } = lane.target
+                    && let Some(norm) = auto.evaluate_lane(lane, beat)
+                {
+                    param.apply(&mut inst, norm);
+                }
+            }
+        }
+        t.instrument = inst;
+        t.rates = EnvRates::from(&inst, self.sample_rate);
     }
 
     /// Hand the engine the control thread's end of the sample ring.

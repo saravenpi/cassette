@@ -708,6 +708,7 @@ impl RenderCore {
             .map(normalized_to_pan);
         self.synth
             .set_track_automation_mix(track, auto_vol, auto_pan, snap);
+        self.synth.apply_track_synth_automation(track, auto, beat);
         self.synth.apply_track_effect_automation(track, auto, beat);
     }
 
