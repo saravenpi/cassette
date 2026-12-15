@@ -66,6 +66,40 @@ impl ParamSpec {
             value
         }
     }
+
+    /// Map a normalized automation value in `0.0..=1.0` into this parameter's
+    /// native range, respecting logarithmic scaling and choice rounding.
+    pub fn from_normalized(&self, norm: f32) -> f32 {
+        let t = if norm.is_finite() {
+            norm.clamp(0.0, 1.0)
+        } else {
+            return self.default;
+        };
+        let raw = if self.log && self.min > 0.0 && self.max > self.min {
+            self.min * (self.max / self.min).powf(t)
+        } else if self.log && self.min == 0.0 && self.max > 0.0 {
+            (1.0 + self.max).powf(t) - 1.0
+        } else {
+            self.min + (self.max - self.min) * t
+        };
+        self.clamp(raw)
+    }
+
+    /// Map a native parameter value into `0.0..=1.0`, inverting [`Self::from_normalized`].
+    pub fn to_normalized(&self, value: f32) -> f32 {
+        let v = self.clamp(value);
+        if (self.max - self.min).abs() <= f32::EPSILON {
+            return 0.0;
+        }
+        let norm = if self.log && self.min > 0.0 && self.max > self.min {
+            (v / self.min).ln() / (self.max / self.min).ln()
+        } else if self.log && self.min == 0.0 && self.max > 0.0 {
+            (1.0 + v).ln() / (1.0 + self.max).ln()
+        } else {
+            (v - self.min) / (self.max - self.min)
+        };
+        norm.clamp(0.0, 1.0)
+    }
 }
 
 const fn param(

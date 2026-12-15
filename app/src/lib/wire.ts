@@ -124,6 +124,26 @@ export interface ArpView {
 	seed: number;
 }
 
+/** Which parameter on a track an automation lane modulates. */
+export type AutomationTarget =
+	| 'trackVolume'
+	| 'trackPan'
+	| { effectParam: { effectIndex: number; paramIndex: number } };
+
+/** One breakpoint on an automation curve; `value` is normalized `0..=1`, `curve` is `-1..=1`. */
+export interface AutomationPoint {
+	beat: number;
+	value: number;
+	curve: number;
+}
+
+/** One parameter automation lane on a track, mirroring `src/models/automation.rs`. */
+export interface AutomationLaneView {
+	target: AutomationTarget;
+	points: AutomationPoint[];
+	enabled: boolean;
+}
+
 /** A track: its voice, its mixer strip, and its blocks. */
 export interface TrackView {
 	name: string;
@@ -146,6 +166,7 @@ export interface TrackView {
 	notesRevision: number;
 	blocks: BlockView[];
 	effects: EffectView[];
+	automationLanes?: AutomationLaneView[];
 	instrumentEnabled: boolean;
 	cutoff: number;
 	resonance: number;
@@ -427,6 +448,35 @@ export type EngineEvent =
 	| { moveEffect: { track: number; from: number; to: number } }
 	| { setEffectEnabled: { track: number; index: number; enabled: boolean } }
 	| { setEffectParam: { track: number; index: number; param: number; value: number } }
+	| {
+			setAutomationPoint: {
+				track: number;
+				target: AutomationTarget;
+				beat: number;
+				value: number;
+				curve?: number;
+			};
+	  }
+	| {
+			moveAutomationPoint: {
+				track: number;
+				target: AutomationTarget;
+				index: number;
+				beat: number;
+				value: number;
+			};
+	  }
+	| {
+			setAutomationSegmentCurve: {
+				track: number;
+				target: AutomationTarget;
+				index: number;
+				curve: number;
+			};
+	  }
+	| { deleteAutomationPoint: { track: number; target: AutomationTarget; index: number } }
+	| { clearAutomationLane: { track: number; target: AutomationTarget } }
+	| { setAutomationLaneEnabled: { track: number; target: AutomationTarget; enabled: boolean } }
 	| { setMasterVolume: { volume: number } }
 	| { exportStems: { dir?: string | null } }
 	| { exportAudio: { path: string | null } }

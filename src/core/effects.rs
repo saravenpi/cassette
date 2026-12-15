@@ -7,7 +7,8 @@
 //! do I/O or panic.
 
 use crate::core::MAX_TRACKS;
-use crate::models::{Effect, EffectChain, EffectKind, MAX_EFFECTS};
+use crate::core::render::MirroredAutomation;
+use crate::models::{AutomationTarget, Effect, EffectChain, EffectKind, MAX_EFFECTS};
 use rtrb::Producer;
 
 const SILENCE: f32 = 1e-5;
@@ -58,6 +59,38 @@ fn param(effect: &Effect, index: usize) -> f32 {
         Some(value) if value.is_finite() => value.clamp(spec.min, spec.max),
         _ => spec.default,
     }
+}
+
+fn automated_effect(
+    mut effective: Effect,
+    effect_index: usize,
+    automation: Option<&MirroredAutomation>,
+    beat: f32,
+) -> (Effect, bool) {
+    let Some(auto) = automation else {
+        return (effective, false);
+    };
+    let mut modulated = false;
+    for lane in auto.lanes.iter() {
+        let AutomationTarget::EffectParam {
+            effect_index: target_fx,
+            param_index,
+        } = lane.target
+        else {
+            continue;
+        };
+        if target_fx != effect_index {
+            continue;
+        }
+        let Some(norm) = auto.evaluate_lane(lane, beat) else {
+            continue;
+        };
+        if let Some(spec) = effective.kind.spec().get(param_index) {
+            effective.params[param_index] = spec.from_normalized(norm);
+            modulated = true;
+        }
+    }
+    (effective, modulated)
 }
 
 /// A value that glides toward its target with a one-pole filter.
@@ -1263,6 +1296,7 @@ pub struct EffectSlot {
     pub id: u32,
     pub effect: Effect,
     pub instance: Box<EffectInstance>,
+    pub automated: bool,
 }
 
 /// One track's insert chain: up to [`MAX_EFFECTS`] running instances.
@@ -1366,6 +1400,7 @@ impl TrackEffects {
                     id: effect.id,
                     effect: *effect,
                     instance: inst,
+                    automated: false,
                 });
             }
         }
@@ -1403,6 +1438,24 @@ impl TrackEffects {
                 .configure(&slot.effect, self.sample_rate, self.frames_per_beat);
         }
         self.update_hold();
+    }
+
+    /// Apply active `EffectParam` automation lanes at `beat` without mutating
+    /// each slot's static base parameters. Restores static values once a lane
+    /// is disabled, emptied, or removed.
+    pub fn apply_automation(&mut self, automation: Option<&MirroredAutomation>, beat: f32) {
+        for (effect_index, slot_opt) in self.slots[..self.len].iter_mut().enumerate() {
+            let Some(slot) = slot_opt else {
+                continue;
+            };
+            let (effective, modulated) =
+                automated_effect(slot.effect, effect_index, automation, beat);
+            if modulated || slot.automated {
+                slot.instance
+                    .configure(&effective, self.sample_rate, self.frames_per_beat);
+                slot.automated = modulated;
+            }
+        }
     }
 
     /// Run one stereo frame through the enabled effects, in chain order.

@@ -12,7 +12,7 @@ use super::App;
 use super::selection::BlockRef;
 use crate::core::meter::MeterBank;
 use crate::events::Event;
-use crate::models::Song;
+use crate::models::{AutomationTarget, Song};
 use crate::ui::view::Cursor;
 
 /// Most steps kept in either direction.
@@ -50,6 +50,8 @@ enum Gesture {
     Bpm,
     Take,
     EffectParam(usize, usize, usize),
+    AutomationMove(usize, AutomationTarget),
+    AutomationCurve(usize, AutomationTarget, usize),
     MasterVolume,
 }
 
@@ -148,7 +150,20 @@ fn kind(event: &Event, cursor_track: usize, recording: bool) -> Kind {
         | Event::SetInstrumentEnabled { .. }
         | Event::ConsolidateBlocks { .. }
         | Event::SetBlockWarpMode { .. }
-        | Event::SetBlockReverse { .. } => Kind::Edit,
+        | Event::SetBlockReverse { .. }
+        | Event::SetAutomationPoint { .. }
+        | Event::DeleteAutomationPoint { .. }
+        | Event::ClearAutomationLane { .. }
+        | Event::SetAutomationLaneEnabled { .. } => Kind::Edit,
+        Event::MoveAutomationPoint { track, target, .. } => {
+            Kind::Stream(Gesture::AutomationMove(*track, *target))
+        }
+        Event::SetAutomationSegmentCurve {
+            track,
+            target,
+            index,
+            ..
+        } => Kind::Stream(Gesture::AutomationCurve(*track, *target, *index)),
         Event::SetEffectParam {
             track,
             index,

@@ -8,6 +8,7 @@
 //! ([`timeline`]), notes inside MIDI blocks ([`notes`]), track state
 //! ([`tracks`]), audio samples ([`samples`]) and the transport ([`transport`]).
 
+mod automation;
 mod clipboard;
 mod consolidate;
 mod effects;
@@ -517,6 +518,52 @@ impl App {
                 param,
                 value,
             } => self.set_effect_param(track, index, param, value),
+            Event::SetAutomationPoint {
+                track,
+                target,
+                beat,
+                value,
+                curve,
+            } => self.set_automation_point(
+                track,
+                target,
+                crate::models::AutomationPoint { beat, value, curve },
+            ),
+            Event::MoveAutomationPoint {
+                track,
+                target,
+                index,
+                beat,
+                value,
+            } => self.move_automation_point(
+                track,
+                target,
+                index,
+                crate::models::AutomationPoint {
+                    beat,
+                    value,
+                    curve: 0.0,
+                },
+            ),
+            Event::SetAutomationSegmentCurve {
+                track,
+                target,
+                index,
+                curve,
+            } => self.set_automation_segment_curve(track, target, index, curve),
+            Event::DeleteAutomationPoint {
+                track,
+                target,
+                index,
+            } => self.delete_automation_point(track, target, index),
+            Event::ClearAutomationLane { track, target } => {
+                self.clear_automation_lane(track, target)
+            }
+            Event::SetAutomationLaneEnabled {
+                track,
+                target,
+                enabled,
+            } => self.set_automation_lane_enabled(track, target, enabled),
             Event::SetMasterVolume { volume } => self.set_master_volume(volume),
             Event::ExportStems { dir } => self.export_stems(dir),
             Event::ExportProject { path } => self.export_project(path),
@@ -546,6 +593,7 @@ impl App {
         self.repush_lanes();
         for track in 0..self.song.tracks.len() {
             self.push_effects(track);
+            self.push_automation(track);
         }
         self.push_effects(crate::models::song::MASTER_TRACK);
         self.send(RtCommand::SetMetronome { on: self.metronome });
@@ -715,6 +763,7 @@ impl App {
                         params: effect.params[..effect.kind.spec().len()].to_vec(),
                     })
                     .collect(),
+                automation_lanes: track.automation_lanes.clone(),
             })
             .collect();
 

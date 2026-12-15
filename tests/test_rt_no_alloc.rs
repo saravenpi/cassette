@@ -510,4 +510,37 @@ mod red_zone {
             "the scoped track's frames reached the ring"
         );
     }
+
+    #[test]
+    fn mirroring_and_evaluating_automation_allocates_nothing() {
+        use cassette::core::render::MirroredAutomation;
+        use cassette::models::{AutomationLane, AutomationTarget, Effect, EffectKind};
+
+        let mut song = Song::new();
+        let mut filter = Effect::new(EffectKind::Filter);
+        filter.id = 1;
+        song.tracks[0].effects.push(filter);
+        let mut core = RenderCore::new(&song, DEFAULT_SAMPLE_RATE);
+
+        let mut vol = AutomationLane::new(AutomationTarget::TrackVolume);
+        vol.insert_or_update_point(0.0, 0.2, 0.0);
+        vol.insert_or_update_point(2.0, 0.9, 0.4);
+        let mut cutoff = AutomationLane::new(AutomationTarget::EffectParam { effect_index: 0, param_index: 1 });
+        cutoff.insert_or_update_point(0.0, 0.1, 0.0);
+        cutoff.insert_or_update_point(2.0, 0.9, -0.3);
+
+        let (mirror_a, mirror_b) = (Arc::new(MirroredAutomation::from_lanes(&[vol, cutoff])), Arc::new(MirroredAutomation::from_lanes(&[])));
+        let (_keep_a, _keep_b) = (mirror_a.clone(), mirror_b.clone());
+        let mut out = vec![0.0f32; 512 * 2];
+
+        assert_no_alloc::assert_no_alloc(|| {
+            core.apply(RtCommand::SetAutomation { track: 0, automation: mirror_a });
+            core.apply(RtCommand::NoteOn { track: 0, pitch: 60, velocity: 100 });
+            core.apply(RtCommand::Play);
+            for _ in 0..8 { core.process(&mut out); }
+            core.apply(RtCommand::SetAutomation { track: 0, automation: mirror_b });
+            core.process(&mut out);
+        });
+        assert!(out.iter().any(|s| s.abs() > 0.0));
+    }
 }

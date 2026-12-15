@@ -17,12 +17,14 @@ use crate::core::audio::{
     select_backend_for_device,
 };
 use crate::core::effects::{EFFECT_RING_CAPACITY, EffectHandoff, EffectInstance};
-use crate::core::render::{MirroredBlock, MirroredNote, RenderCore, RtCommand};
+use crate::core::render::{
+    MirroredAutomation, MirroredBlock, MirroredNote, RenderCore, RtCommand,
+};
 use crate::core::sample::{
     NO_SLOT, SAMPLE_RETURN_CAPACITY, SAMPLE_RING_CAPACITY, SampleMsg, SampleTable,
 };
 use crate::core::{DEFAULT_SAMPLE_RATE, MAX_TRACKS, RT_COMMAND_CAPACITY};
-use crate::models::{EffectChain, Song};
+use crate::models::{AutomationLane, EffectChain, Song};
 
 /// Everything the audio thread owns: the render core, the command consumer and
 /// the shared snapshot it publishes. The sample ring's consumer lives inside the
@@ -80,6 +82,7 @@ pub struct AudioEngine {
     producer: Mutex<Producer<RtCommand>>,
     retired: Mutex<Vec<Arc<[MirroredBlock]>>>,
     retired_notes: Mutex<Vec<Arc<[MirroredNote]>>>,
+    retired_automation: Mutex<Vec<Arc<MirroredAutomation>>>,
     sample_producer: Option<Producer<SampleMsg>>,
     sample_returns: Option<Consumer<Box<SampleTable>>>,
     effects: Mutex<EffectControl>,
@@ -195,6 +198,7 @@ impl AudioEngine {
             producer: Mutex::new(producer),
             retired: Mutex::new(Vec::new()),
             retired_notes: Mutex::new(Vec::new()),
+            retired_automation: Mutex::new(Vec::new()),
             sample_producer: Some(sample_producer),
             sample_returns: Some(sample_return_consumer),
             effects: Mutex::new(EffectControl {
@@ -382,6 +386,9 @@ impl AudioEngine {
                 drop(instance);
             }
         }
+        if let Ok(mut retired) = self.retired_automation.lock() {
+            retired.retain(|held| Arc::strong_count(held) > 1);
+        }
     }
 
     fn send_internal(&self, command: RtCommand) -> bool {
@@ -447,6 +454,23 @@ impl AudioEngine {
         self.send(RtCommand::SetNotes {
             track: track as u8,
             notes,
+        })
+    }
+
+    /// Replace one track's automation mirror on the audio thread. Returns `false`
+    /// if the command queue is full. Kept alive like [`AudioEngine::set_blocks`].
+    pub fn set_automation(&self, track: usize, lanes: &[AutomationLane]) -> bool {
+        let automation = Arc::new(MirroredAutomation::from_lanes(lanes));
+        match self.retired_automation.lock() {
+            Ok(mut retired) => {
+                retired.retain(|held| Arc::strong_count(held) > 1);
+                retired.push(automation.clone());
+            }
+            Err(_) => return false,
+        }
+        self.send(RtCommand::SetAutomation {
+            track: track as u8,
+            automation,
         })
     }
 
@@ -520,6 +544,7 @@ impl AudioEngine {
                 solo: track.solo,
             });
             ok &= self.set_effects(track_index, &EffectChain::from_effects(&track.effects));
+            ok &= self.set_automation(track_index, &track.automation_lanes);
             let blocks: Vec<MirroredBlock> = track
                 .blocks
                 .iter()
