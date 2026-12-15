@@ -1,13 +1,21 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
-	import { loadSpectrum, loadWaveform } from '$lib/api';
-	import { formatFreq, FREQ_GRID, freqToX } from '$lib/eqEight';
-	import { waveWindow, waveformPoints } from '$lib/geometry';
+	import { loadSpectrum, loadWaveform, scope } from '$lib/api';
+	import {
+		clipFadeGain,
+		computeScopeSpectrum,
+		formatFreq,
+		FREQ_GRID,
+		freqToX,
+		interpolatePlayheadBeats,
+		sampleSpectrumSlice,
+		scaleSpectrumBin
+	} from '$lib/eqEight';
+	import { clipWaveformPolygons, waveWindow } from '$lib/geometry';
 	import { trackColor } from '$lib/palette';
 	import { session } from '$lib/session.svelte';
 	import type { BlockView, ClipSpectrum, TrackView, WarpMode, Waveform } from '$lib/wire';
 
-	const WAVE_HEIGHT = 120;
 	const BINS = 36;
 	const DB_GRID = [-12, -24, -36, -48];
 	const WARP_MODES: { id: WarpMode; label: string }[] = [
@@ -28,17 +36,27 @@
 
 	let wave = $state<Waveform | null>(null);
 	let specData = $state<ClipSpectrum | null>(null);
+	let wavePaneEl = $state<HTMLDivElement | null>(null);
+	let specPaneEl = $state<HTMLDivElement | null>(null);
 	let specWidth = $state(360);
 	let specHeight = $state(160);
 	let waveWidth = $state(360);
+	let waveHeight = $state(144);
 	let liveBins = $state<number[]>(new Array(BINS).fill(0));
 	let peakBins = $state<number[]>(new Array(BINS).fill(0));
+	let playheadBeats = $state(0);
 	let animId: number | null = null;
+	let resizeObserver: ResizeObserver | null = null;
+	let anchorBeats = 0;
+	let anchorTime = 0;
+	let latestScopeBins: number[] | null = null;
+	let waitingScope = false;
+	let destroyed = false;
 
 	const fillColor = $derived(trackColor(trackView.colorIndex));
+	const specGradId = $derived(`clip-spec-grad-${track}-${blockIndex}`);
 	const bpm = $derived(session.snapshot?.bpm ?? 120);
 	const isPlaying = $derived(session.snapshot?.playing ?? false);
-	const playheadBeats = $derived(session.snapshot?.transportPositionBeats ?? 0);
 	const fadeInBeats = $derived(block.fadeInBeats ?? 0);
 	const fadeOutBeats = $derived(block.fadeOutBeats ?? 0);
 	const warpMode = $derived<WarpMode>(block.warpMode ?? 'off');
@@ -69,16 +87,18 @@
 				)
 	);
 
-	const wavePoints = $derived(
-		wave === null || visible === null
-			? ''
-			: waveformPoints(wave.peaks, WAVE_HEIGHT, visible, Math.max(120, waveWidth))
-	);
-
 	const fileName = $derived.by(() => {
 		if (!block.source) return 'No source';
 		const parts = block.source.split(/[/\\]/);
 		return parts[parts.length - 1] ?? block.source;
+	});
+
+	$effect(() => {
+		const snapBeats = session.snapshot?.transportPositionBeats ?? 0;
+		void isPlaying;
+		anchorBeats = snapBeats;
+		anchorTime = performance.now();
+		playheadBeats = snapBeats;
 	});
 
 	$effect(() => {
@@ -100,8 +120,9 @@
 			.then((s) => {
 				if (active) {
 					specData = s;
-					liveBins = s.overall.slice(0, BINS);
-					peakBins = s.overall.slice(0, BINS);
+					const scaled = s.overall.slice(0, BINS).map((v) => scaleSpectrumBin(v, gainDb, 1));
+					liveBins = scaled;
+					peakBins = scaled.slice();
 				}
 			})
 			.catch(() => {
@@ -112,57 +133,124 @@
 		};
 	});
 
-	function updateSpectrum(): void {
-		const spec = specData;
-		if (spec !== null) {
+	function pollLiveScope(active: boolean): void {
+		if (!active) {
+			latestScopeBins = null;
+			return;
+		}
+		if (waitingScope) return;
+		waitingScope = true;
+		scope()
+			.then((frames) => {
+				if (!destroyed) {
+					latestScopeBins = computeScopeSpectrum(
+						frames,
+						session.snapshot?.sampleRate ?? 44100,
+						BINS
+					);
+				}
+			})
+			.catch(() => {})
+			.finally(() => {
+				waitingScope = false;
+			});
+	}
+
+	function targetSpectrum(beats: number, playing: boolean): number[] | null {
+		const inClip = beats >= block.startBeats && beats <= block.startBeats + block.lengthBeats;
+		if (playing && inClip) {
+			if (latestScopeBins !== null && latestScopeBins.some((v) => v > 0.01)) {
+				return latestScopeBins;
+			}
+			if (specData !== null && specData.slices.length > 0) {
+				const progress =
+					block.lengthBeats > 0
+						? Math.max(0, Math.min(1, (beats - block.startBeats) / block.lengthBeats))
+						: 0;
+				const pos = reverse ? 1 - progress : progress;
+				const clipSec = (block.lengthBeats * 60 * block.rate) / Math.max(20, bpm);
+				const currentSec = block.offsetSeconds + pos * clipSec;
+				const fadeGain = clipFadeGain(
+					beats - block.startBeats,
+					block.lengthBeats,
+					fadeInBeats,
+					fadeOutBeats
+				);
+				return sampleSpectrumSlice(
+					specData.slices,
+					currentSec / Math.max(0.01, specData.durationSeconds),
+					BINS,
+					gainDb,
+					fadeGain
+				);
+			}
+			return null;
+		}
+		if (specData === null) return null;
+		return specData.overall.slice(0, BINS).map((v) => scaleSpectrumBin(v, gainDb, 1));
+	}
+
+	function updateRealtime(): void {
+		if (destroyed) return;
+		const loop = session.snapshot?.looping ? (session.snapshot?.loopRegion ?? null) : null;
+		const nextBeats = isPlaying
+			? interpolatePlayheadBeats(anchorBeats, (performance.now() - anchorTime) / 1000, bpm, loop)
+			: anchorBeats;
+		playheadBeats = nextBeats;
+		const inClip =
+			nextBeats >= block.startBeats && nextBeats <= block.startBeats + block.lengthBeats;
+		const live = isPlaying && inClip;
+		pollLiveScope(live && track === session.snapshot?.cursor.track);
+		const target = targetSpectrum(nextBeats, isPlaying);
+		if (target !== null) {
 			const next = liveBins.slice();
 			const peaks = peakBins.slice();
-			if (isPlaying && playheadInClip && spec.slices.length > 0) {
-				const clipSec = (block.lengthBeats * 60 * block.rate) / Math.max(20, bpm);
-				const currentSec = block.offsetSeconds + clipProgress * clipSec;
-				const totalSec = Math.max(0.01, spec.durationSeconds);
-				const sliceFrac = Math.max(0, Math.min(0.999, currentSec / totalSec));
-				const sliceIdx = Math.floor(sliceFrac * spec.slices.length);
-				const slice = spec.slices[sliceIdx] ?? spec.overall;
-				let fadeGain = 1;
-				const elapsedBeats = playheadBeats - block.startBeats;
-				if (fadeInBeats > 0 && elapsedBeats < fadeInBeats) {
-					const t = Math.max(0, Math.min(1, elapsedBeats / fadeInBeats));
-					fadeGain *= t * t * (3 - 2 * t);
-				}
-				if (fadeOutBeats > 0 && elapsedBeats > block.lengthBeats - fadeOutBeats) {
-					const rem = Math.max(0, block.lengthBeats - elapsedBeats);
-					const t = Math.max(0, Math.min(1, rem / fadeOutBeats));
-					fadeGain *= t * t * (3 - 2 * t);
-				}
-				for (let i = 0; i < BINS; i++) {
-					const target = (slice[i] ?? 0) * fadeGain;
-					next[i] += (target - next[i]) * 0.35;
-					peaks[i] = Math.max(peaks[i] * 0.985, next[i]);
-				}
-			} else {
-				for (let i = 0; i < BINS; i++) {
-					const target = spec.overall[i] ?? 0;
-					next[i] += (target - next[i]) * 0.2;
-					peaks[i] = Math.max(peaks[i] * 0.96, next[i]);
-				}
+			const decay = live ? 0.985 : 0.95;
+			for (let i = 0; i < BINS; i++) {
+				const goal = target[i] ?? 0;
+				const rate = live ? (goal > next[i] ? 0.45 : 0.22) : 0.25;
+				next[i] += (goal - next[i]) * rate;
+				peaks[i] = Math.max(peaks[i] * decay, next[i]);
 			}
 			liveBins = next;
 			peakBins = peaks;
 		}
-		animId = requestAnimationFrame(updateSpectrum);
+		animId = requestAnimationFrame(updateRealtime);
 	}
 
 	onMount(() => {
-		animId = requestAnimationFrame(updateSpectrum);
+		const waveRect = wavePaneEl?.getBoundingClientRect();
+		if (waveRect && waveRect.width > 0) waveWidth = waveRect.width;
+		if (waveRect && waveRect.height > 0) waveHeight = waveRect.height;
+		const specRect = specPaneEl?.getBoundingClientRect();
+		if (specRect && specRect.width > 0) specWidth = specRect.width;
+		if (specRect && specRect.height > 0) specHeight = specRect.height;
+		if (typeof ResizeObserver !== 'undefined') {
+			resizeObserver = new ResizeObserver((entries) => {
+				for (const entry of entries) {
+					const { width, height } = entry.contentRect;
+					if (entry.target === wavePaneEl && width > 0) waveWidth = width;
+					if (entry.target === wavePaneEl && height > 0) waveHeight = height;
+					if (entry.target === specPaneEl && width > 0) specWidth = width;
+					if (entry.target === specPaneEl && height > 0) specHeight = height;
+				}
+			});
+			if (wavePaneEl) resizeObserver.observe(wavePaneEl);
+			if (specPaneEl) resizeObserver.observe(specPaneEl);
+		}
+		animId = requestAnimationFrame(updateRealtime);
 	});
 
 	onDestroy(() => {
+		destroyed = true;
 		if (animId !== null) cancelAnimationFrame(animId);
+		resizeObserver?.disconnect();
 	});
 
 	const W = $derived(Math.max(160, specWidth));
 	const H = $derived(Math.max(90, specHeight));
+	const waveSvgWidth = $derived(Math.max(120, waveWidth));
+	const waveSvgHeight = $derived(Math.max(60, waveHeight - 24));
 
 	const spectrumPaths = $derived.by(() => {
 		const pts: [number, number][] = [];
@@ -190,42 +278,20 @@
 	});
 
 	const linearGain = $derived(Math.pow(10, gainDb / 20));
-	const clipOver = $derived.by(() => {
-		if (wave === null) return false;
-		return wave.peaks.some((p) => p * linearGain > 1.0);
-	});
-
-	const waveRmsPoints = $derived.by(() => {
-		if (wave === null) return '';
-		const n = wave.peaks.length;
-		if (n === 0) return '';
-		const mid = WAVE_HEIGHT / 2;
-		const top: string[] = [];
-		const bot: string[] = [];
-		for (let i = 0; i < n; i++) {
-			const x = (i / Math.max(1, n - 1)) * 100;
-			const amp = Math.min(1, wave.peaks[i] * linearGain * 0.62) * (mid - 2);
-			top.push(`${x.toFixed(2)},${(mid - amp).toFixed(2)}`);
-			bot.push(`${x.toFixed(2)},${(mid + amp).toFixed(2)}`);
+	const wavePolygons = $derived.by(() => {
+		if (wave === null || visible === null) {
+			return { peakPoints: '', rmsPoints: '', clips: false };
 		}
-		return `${top.join(' ')} ${bot.reverse().join(' ')}`;
+		return clipWaveformPolygons({
+			peaks: wave.peaks,
+			window: visible,
+			width: waveSvgWidth,
+			height: waveSvgHeight,
+			linearGain,
+			reverse
+		});
 	});
-
-	const scaledWavePoints = $derived.by(() => {
-		if (wave === null) return '';
-		const n = wave.peaks.length;
-		if (n === 0) return '';
-		const mid = WAVE_HEIGHT / 2;
-		const top: string[] = [];
-		const bot: string[] = [];
-		for (let i = 0; i < n; i++) {
-			const x = (i / Math.max(1, n - 1)) * 100;
-			const amp = Math.min(1, wave.peaks[i] * linearGain) * (mid - 1);
-			top.push(`${x.toFixed(2)},${(mid - amp).toFixed(2)}`);
-			bot.push(`${x.toFixed(2)},${(mid + amp).toFixed(2)}`);
-		}
-		return `${top.join(' ')} ${bot.reverse().join(' ')}`;
-	});
+	const clipOver = $derived(wavePolygons.clips);
 
 	function setFade(edge: 'in' | 'out', event: Event): void {
 		const val = Number((event.currentTarget as HTMLInputElement).value);
@@ -398,32 +464,37 @@
 		</div>
 	</aside>
 
-	<div class="wave-pane" bind:clientWidth={waveWidth}>
+	<div class="wave-pane" bind:this={wavePaneEl}>
 		<div class="pane-label">
 			<span>WAVEFORM &amp; FADES</span>
-			{#if clipOver}
-				<span class="clip-warn">OVER 0 dBFS</span>
-			{/if}
+			<span class="pane-flags">
+				{#if reverse}
+					<span class="pane-mode">REV</span>
+				{/if}
+				{#if clipOver}
+					<span class="clip-warn">OVER 0 dBFS</span>
+				{/if}
+			</span>
 		</div>
-		{#if wave !== null && visible !== null && scaledWavePoints !== ''}
-			{@const w = Math.max(120, waveWidth)}
+		{#if wave !== null && visible !== null && wavePolygons.peakPoints !== ''}
+			{@const w = waveSvgWidth}
 			{@const inW = (fadeInBeats / Math.max(0.001, block.lengthBeats)) * w}
 			{@const outW = (fadeOutBeats / Math.max(0.001, block.lengthBeats)) * w}
 			{@const outStart = w - outW}
 			<svg
 				class="clip-wave-svg"
-				viewBox="{visible.x} 0 {visible.width} {WAVE_HEIGHT}"
+				viewBox="0 0 {w} {waveSvgHeight}"
 				preserveAspectRatio="none"
 			>
-				<line x1={visible.x} y1={WAVE_HEIGHT / 2} x2={visible.x + visible.width} y2={WAVE_HEIGHT / 2} class="wave-zero" />
+				<line x1="0" y1={waveSvgHeight / 2} x2={w} y2={waveSvgHeight / 2} class="wave-zero" />
 				<polygon
-					points={scaledWavePoints}
-					fill={clipOver ? 'var(--danger)' : fillColor}
+					points={wavePolygons.peakPoints}
+					fill={clipOver ? 'var(--alert)' : fillColor}
 					fill-opacity="0.45"
-					stroke={clipOver ? 'var(--danger)' : fillColor}
-					stroke-width="0.4"
+					stroke={clipOver ? 'var(--alert)' : fillColor}
+					stroke-width="0.6"
 				/>
-				<polygon points={waveRmsPoints} fill={fillColor} fill-opacity="0.88" />
+				<polygon points={wavePolygons.rmsPoints} fill={fillColor} fill-opacity="0.88" />
 			</svg>
 			<svg class="clip-fade-svg" viewBox="0 0 {w} 100" preserveAspectRatio="none">
 				{#if inW > 0.5}
@@ -461,14 +532,14 @@
 		{/if}
 	</div>
 
-	<div class="spectrum-pane" bind:clientWidth={specWidth} bind:clientHeight={specHeight}>
+	<div class="spectrum-pane" bind:this={specPaneEl}>
 		<div class="pane-label">
 			<span>AUDIO SPECTRUM</span>
 			<span class="pane-mode">{isPlaying && playheadInClip ? 'LIVE' : 'CLIP'}</span>
 		</div>
 		<svg class="spectrum-svg" viewBox="0 0 {W} {H}">
 			<defs>
-				<linearGradient id="clipSpecGrad" x1="0" y1="0" x2="0" y2="1">
+				<linearGradient id={specGradId} x1="0" y1="0" x2="0" y2="1">
 					<stop offset="0%" stop-color={fillColor} stop-opacity="0.45" />
 					<stop offset="100%" stop-color={fillColor} stop-opacity="0.03" />
 				</linearGradient>
@@ -487,7 +558,7 @@
 			{/each}
 
 			{#if spectrumPaths.area}
-				<path d={spectrumPaths.area} fill="url(#clipSpecGrad)" />
+				<path d={spectrumPaths.area} fill="url(#{specGradId})" />
 			{/if}
 			{#if spectrumPaths.peak}
 				<path d={spectrumPaths.peak} class="spec-peak" stroke={fillColor} />
@@ -686,6 +757,12 @@
 		pointer-events: none;
 	}
 
+	.pane-flags {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+	}
+
 	.pane-mode {
 		color: var(--clip-color);
 	}
@@ -699,12 +776,14 @@
 	}
 
 	.wave-zero {
-		stroke: var(--border);
-		stroke-width: 0.4;
+		stroke: var(--grid-major);
+		stroke-width: 1;
+		stroke-dasharray: 2 2;
+		vector-effect: non-scaling-stroke;
 	}
 
 	.clip-warn {
-		color: var(--danger);
+		color: var(--alert);
 		font-weight: 700;
 	}
 
@@ -737,6 +816,7 @@
 	.grid-line {
 		stroke: var(--grid-minor);
 		stroke-width: 1;
+		stroke-dasharray: 2 2;
 		shape-rendering: crispEdges;
 	}
 

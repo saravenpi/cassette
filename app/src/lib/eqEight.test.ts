@@ -1,13 +1,17 @@
 import {
 	biquadGainDb,
 	clampBandQ,
+	clipFadeGain,
 	computeCompositeCurve,
 	computeScopeSpectrum,
 	fineDragScale,
 	formatFreq,
 	freqToX,
 	gainToY,
+	interpolatePlayheadBeats,
 	isBandActive,
+	sampleSpectrumSlice,
+	scaleSpectrumBin,
 	unpackBands,
 	xToFreq,
 	yToGain
@@ -162,5 +166,36 @@ describe('eqEight precision helpers and scope spectrum', () => {
 		expect(bins[peakIndex]).toBeGreaterThan(0.8);
 		expect(bins[0]).toBeLessThan(0.25);
 		expect(bins[35]).toBeLessThan(0.25);
+	});
+
+	it('interpolates playhead beats smoothly with loop wrap', () => {
+		expect(interpolatePlayheadBeats(4, 0.1, 120, null)).toBeCloseTo(4.2, 4);
+		expect(interpolatePlayheadBeats(4, 1.0, 120, null)).toBeCloseTo(4.3, 4);
+		expect(interpolatePlayheadBeats(7.9, 0.1, 120, { startBeats: 4, endBeats: 8 })).toBeCloseTo(
+			4.1,
+			4
+		);
+	});
+
+	it('scales spectrum bins with gain, fades, and slice interpolation', () => {
+		expect(scaleSpectrumBin(0, 12, 1)).toBe(0);
+		expect(scaleSpectrumBin(0.5, 0, 1)).toBeCloseTo(0.5, 4);
+		expect(scaleSpectrumBin(0.5, 6, 1)).toBeGreaterThan(0.5);
+		expect(scaleSpectrumBin(0.5, 0, 0)).toBe(0);
+		expect(clipFadeGain(0, 4, 1, 1)).toBe(0);
+		expect(clipFadeGain(2, 4, 1, 1)).toBe(1);
+		expect(clipFadeGain(4, 4, 1, 1)).toBe(0);
+		const mid = sampleSpectrumSlice(
+			[
+				[0.2, 0.4],
+				[0.6, 0.8]
+			],
+			0.5,
+			2,
+			0,
+			1
+		);
+		expect(mid[0]).toBeCloseTo(0.4, 4);
+		expect(mid[1]).toBeCloseTo(0.6, 4);
 	});
 });

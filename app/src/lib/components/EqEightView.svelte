@@ -19,6 +19,7 @@
 		type EqBand
 	} from '$lib/eqEight';
 	import { specFor } from '$lib/chain';
+	import { trackColor } from '$lib/palette';
 	import { session } from '$lib/session.svelte';
 	import { MASTER_TRACK, type EffectView } from '$lib/wire';
 	import Knob from './Knob.svelte';
@@ -56,6 +57,13 @@
 	const bands = $derived(unpackBands(effect.params));
 	const curve = $derived(computeCompositeCurve(bands, WIDTH, HEIGHT));
 	const currentBand = $derived(bands[selectedBand] ?? bands[0]);
+	const accentColor = $derived.by(() => {
+		if (index === MASTER_TRACK) return 'var(--silver)';
+		const colorIndex = session.snapshot?.tracks[index]?.colorIndex;
+		return colorIndex !== undefined ? trackColor(colorIndex) : 'var(--silver)';
+	});
+	const curveGradId = $derived(`eq-curve-grad-${index}-${at}`);
+	const specGradId = $derived(`eq-spec-grad-${index}-${at}`);
 
 	const freqSpec = $derived(spec?.params[selectedBand * 4]);
 	const gainSpec = $derived(spec?.params[selectedBand * 4 + 1]);
@@ -370,7 +378,12 @@
 	}
 </script>
 
-<div class="eq-eight" role="region" aria-label="EQ Eight visual equalizer">
+<div
+	class="eq-eight"
+	style="--eq-color: {accentColor}"
+	role="region"
+	aria-label="EQ Eight visual equalizer"
+>
 	<div class="display" bind:clientWidth={displayWidth} bind:clientHeight={displayHeight}>
 		<svg
 			bind:this={svgElem}
@@ -383,13 +396,13 @@
 			onpointerleave={onSvgPointerLeave}
 		>
 			<defs>
-				<linearGradient id="curveGradient" x1="0" y1="0" x2="0" y2="1">
-					<stop offset="0%" stop-color="var(--green)" stop-opacity="0.32" />
-					<stop offset="100%" stop-color="var(--green)" stop-opacity="0.02" />
+				<linearGradient id={curveGradId} x1="0" y1="0" x2="0" y2="1">
+					<stop offset="0%" stop-color={accentColor} stop-opacity="0.32" />
+					<stop offset="100%" stop-color={accentColor} stop-opacity="0.02" />
 				</linearGradient>
-				<linearGradient id="spectrumGradient" x1="0" y1="0" x2="0" y2="1">
-					<stop offset="0%" stop-color="var(--blue)" stop-opacity="0.22" />
-					<stop offset="100%" stop-color="var(--blue)" stop-opacity="0.0" />
+				<linearGradient id={specGradId} x1="0" y1="0" x2="0" y2="1">
+					<stop offset="0%" stop-color={accentColor} stop-opacity="0.24" />
+					<stop offset="100%" stop-color={accentColor} stop-opacity="0.02" />
 				</linearGradient>
 			</defs>
 
@@ -421,7 +434,7 @@
 			</g>
 
 			{#if spectrumPath}
-				<path d={spectrumPath} fill="url(#spectrumGradient)" />
+				<path d={spectrumPath} fill="url(#{specGradId})" />
 			{/if}
 			{#if peakSpectrumLine}
 				<path d={peakSpectrumLine} class="spectrum-peak" />
@@ -435,7 +448,7 @@
 			{/if}
 
 			{#if curve.area}
-				<path d={curve.area} fill="url(#curveGradient)" />
+				<path d={curve.area} fill="url(#{curveGradId})" />
 			{/if}
 
 			{#if curve.path}
@@ -621,23 +634,24 @@
 
 	.spectrum-peak {
 		fill: none;
-		stroke: var(--blue);
-		stroke-width: 0.9;
-		opacity: 0.55;
+		stroke: var(--eq-color);
+		stroke-width: 1;
+		stroke-opacity: 0.4;
+		stroke-dasharray: 2 2;
+		vector-effect: non-scaling-stroke;
 		pointer-events: none;
 	}
 
 	.crosshair {
-		stroke: var(--ink-faint);
-		stroke-width: 0.6;
+		stroke: var(--dim);
+		stroke-width: 0.75;
 		stroke-dasharray: 2 2;
 		pointer-events: none;
 	}
 
 	.hover-readout {
 		font-size: 9px;
-		font-family: var(--font-mono);
-		fill: var(--ink);
+		fill: var(--text);
 		pointer-events: none;
 	}
 
@@ -652,6 +666,7 @@
 	.grid-line {
 		stroke: var(--grid-minor);
 		stroke-width: 1;
+		stroke-dasharray: 2 2;
 		shape-rendering: crispEdges;
 	}
 
@@ -676,10 +691,11 @@
 
 	.eq-curve {
 		fill: none;
-		stroke: var(--green);
+		stroke: var(--eq-color);
 		stroke-width: 1.75;
 		stroke-linecap: round;
 		stroke-linejoin: round;
+		vector-effect: non-scaling-stroke;
 	}
 
 	.node {
@@ -702,11 +718,11 @@
 	}
 
 	.node.active .node-ring {
-		stroke: var(--green);
+		stroke: var(--eq-color);
 	}
 
 	.node.selected .node-bg {
-		fill: var(--green);
+		fill: var(--eq-color);
 	}
 
 	.node.selected .node-ring {
@@ -738,7 +754,8 @@
 		gap: 6px;
 		min-height: 0;
 		background: var(--surface);
-		border: 1px solid var(--border-subtle);
+		border: 1px solid var(--border);
+		border-left: 2px solid var(--eq-color);
 		padding: 6px;
 	}
 
@@ -769,7 +786,7 @@
 
 	.band-toggle.selected {
 		background: var(--surface-hover);
-		border-color: var(--green);
+		border-color: var(--eq-color);
 		color: var(--text);
 	}
 
@@ -781,7 +798,7 @@
 	}
 
 	.band-toggle.active .active-dot {
-		background: var(--green);
+		background: var(--eq-color);
 	}
 
 	.band-strip {
@@ -813,8 +830,8 @@
 	}
 
 	.type-pill.selected {
-		background: var(--green);
-		border-color: var(--green);
+		background: var(--eq-color);
+		border-color: var(--eq-color);
 		color: var(--on-green);
 	}
 
@@ -854,7 +871,7 @@
 
 	.param-input:focus {
 		outline: none;
-		border-color: var(--green);
+		border-color: var(--eq-color);
 	}
 
 	.param-input:disabled {
