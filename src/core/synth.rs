@@ -1335,7 +1335,9 @@ impl SynthEngine {
         if track >= MAX_TRACKS {
             return;
         }
-        self.tracks[track].effects.apply_automation(automation, beat);
+        self.tracks[track]
+            .effects
+            .apply_automation(automation, beat);
     }
 
     /// Apply synth voice parameter automation for one track at `beat`.

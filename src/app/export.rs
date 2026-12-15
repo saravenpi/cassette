@@ -1205,7 +1205,9 @@ mod tests {
         let bytes = std::fs::read(path).expect("read exported wav");
         assert!(bytes.len() > 44);
         bytes[44..]
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| {
                 let l = i16::from_le_bytes([c[0], c[1]]) as f32 / 32767.0;
                 let r = i16::from_le_bytes([c[2], c[3]]) as f32 / 32767.0;
@@ -1225,34 +1227,45 @@ mod tests {
         core.apply(RtCommand::Play);
         let mut out = vec![0.0f32; frames * 2];
         core.process(&mut out);
-        out.chunks_exact(2).map(|f| (f[0], f[1])).collect()
+        out.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|f| (f[0], f[1]))
+            .collect()
     }
 
     fn side_rms(stereo: &[(f32, f32)]) -> f32 {
-        let sum: f32 = stereo.iter().map(|(l, r)| {
-            let s = (l - r) * 0.5;
-            s * s
-        }).sum();
+        let sum: f32 = stereo
+            .iter()
+            .map(|(l, r)| {
+                let s = (l - r) * 0.5;
+                s * s
+            })
+            .sum();
         (sum / stereo.len().max(1) as f32).sqrt()
     }
 
     fn app_with_stereo_utility(params: &[f32]) -> App {
-        use crate::events::Event;
-        use crate::models::{EffectKind, song::MASTER_TRACK};
+        use crate::models::{Block, Effect, EffectKind, Note, TrackKind};
 
         let mut app = headless_app();
         app.song.set_bpm(240.0);
         for (track, pitch, pan) in [(0, 60, -0.7), (1, 67, 0.7)] {
-            app.submit(Event::CreateBlock { track, start_beats: 0.0, length_beats: 1.0 });
-            app.submit(Event::AddNote {
-                track, block: 0, pitch, start_beats: 0.0, length_beats: 1.0, velocity: 100,
+            let mut block = Block::new("b", TrackKind::Midi, 0.0, 1.0, "");
+            block.notes.push(Note {
+                pitch,
+                start_beats: 0.0,
+                length_beats: 1.0,
+                velocity: 100,
             });
+            app.song.tracks[track].blocks.push(block);
             app.song.tracks[track].pan = pan;
         }
-        app.submit(Event::AddEffect { track: MASTER_TRACK, kind: EffectKind::Utility, index: None });
+        let mut utility = Effect::new(EffectKind::Utility);
         for (param, &value) in params.iter().enumerate() {
-            app.submit(Event::SetEffectParam { track: MASTER_TRACK, index: 0, param, value });
+            utility.params[param] = value;
         }
+        app.song.master_effects.push(utility);
         app
     }
 
@@ -1280,8 +1293,19 @@ mod tests {
 
         let side_100 = side_rms(&stereo);
         assert!(side_100 > 0.01 && side_rms(&width200) > side_100 * 1.5);
-        assert!(mono.iter().map(|(l, r)| (l - r).abs()).fold(0.0f32, f32::max) < 0.001);
-        assert!(width0.iter().map(|(l, r)| (l - r).abs()).fold(0.0f32, f32::max) < 0.001);
+        assert!(
+            mono.iter()
+                .map(|(l, r)| (l - r).abs())
+                .fold(0.0f32, f32::max)
+                < 0.001
+        );
+        assert!(
+            width0
+                .iter()
+                .map(|(l, r)| (l - r).abs())
+                .fold(0.0f32, f32::max)
+                < 0.001
+        );
     }
 
     #[test]
@@ -1307,7 +1331,13 @@ mod tests {
             .map(|((sl, sr), (pl, pr))| (sl + pl).abs().max((sr - pr).abs()))
             .fold(0.0f32, f32::max);
         assert!(swap_err < 0.001);
-        assert!(left_only.iter().map(|(_, r)| r.abs()).fold(0.0f32, f32::max) < 0.001);
+        assert!(
+            left_only
+                .iter()
+                .map(|(_, r)| r.abs())
+                .fold(0.0f32, f32::max)
+                < 0.001
+        );
         assert!(phase_err < 0.001);
     }
 }

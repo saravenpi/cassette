@@ -926,9 +926,10 @@ fn find_input_device(device_name: Option<&str>) -> Result<cpal::Device> {
     use cpal::traits::{DeviceTrait, HostTrait};
     let host = cpal::default_host();
     if let Some(wanted) = device_name.filter(|s| !s.is_empty() && *s != "default") {
-        let found = host.input_devices().ok().and_then(|mut devs| {
-            devs.find(|d| d.name().ok().as_deref() == Some(wanted))
-        });
+        let found = host
+            .input_devices()
+            .ok()
+            .and_then(|mut devs| devs.find(|d| d.name().ok().as_deref() == Some(wanted)));
         return found
             .or_else(|| host.default_input_device())
             .ok_or_else(|| anyhow!("audio input device {wanted:?} not found"));

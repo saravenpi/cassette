@@ -17,9 +17,7 @@ use crate::core::audio::{
     RenderFn, SharedState, select_backend, select_backend_for_device,
 };
 use crate::core::effects::{EFFECT_RING_CAPACITY, EffectHandoff, EffectInstance};
-use crate::core::render::{
-    MirroredAutomation, MirroredBlock, MirroredNote, RenderCore, RtCommand,
-};
+use crate::core::render::{MirroredAutomation, MirroredBlock, MirroredNote, RenderCore, RtCommand};
 use crate::core::sample::{
     NO_SLOT, SAMPLE_RETURN_CAPACITY, SAMPLE_RING_CAPACITY, SampleMsg, SampleTable,
 };

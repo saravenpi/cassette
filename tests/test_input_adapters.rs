@@ -142,3 +142,43 @@ fn osc_paths_can_be_registered() {
     assert!(adapter.is_registered("/knob/1"));
     assert!(!adapter.is_registered("/knob/2"));
 }
+
+#[test]
+fn raw_midi_parses_notes_cc_and_pitch_bend() {
+    let mut adapter = MidiInputAdapter::new();
+    assert_eq!(
+        adapter.translate_bytes(&[0x90, 60, 100]),
+        vec![Event::NoteOn {
+            pitch: 60,
+            velocity: 100
+        }]
+    );
+    assert_eq!(
+        adapter.translate_bytes(&[0x80, 60, 0]),
+        vec![Event::NoteOff { pitch: 60 }]
+    );
+    assert_eq!(
+        adapter.translate_bytes(&[0xb0, 1, 127]),
+        vec![Event::OscControl {
+            address: "/midi/cc/1".into(),
+            value: 1.0
+        }]
+    );
+    let bend = adapter.translate_bytes(&[0xe0, 0x00, 0x40]);
+    assert!(
+        matches!(&bend[0], Event::OscControl { address, value } if address == "/midi/pitch_bend" && (*value - 0.5).abs() < 0.001)
+    );
+}
+
+#[test]
+fn sustain_pedal_and_filters_work() {
+    let mut adapter = MidiInputAdapter::with_channel_filter(2);
+    assert!(adapter.translate_bytes(&[0x90, 60, 100]).is_empty());
+    assert!(adapter.translate_bytes(&[0xb2, 64, 127]).is_empty());
+    assert!(adapter.translate_bytes(&[0x82, 60, 0]).is_empty());
+    assert_eq!(
+        adapter.translate_bytes(&[0xb2, 64, 0]),
+        vec![Event::NoteOff { pitch: 60 }]
+    );
+    assert!(adapter.translate_bytes(&[0xf8]).is_empty());
+}

@@ -186,7 +186,11 @@ impl App {
                 return false;
             };
             if param_index >= effect.kind.spec().len() {
-                self.status = format!("{} has no parameter {}", effect.kind.name(), param_index + 1);
+                self.status = format!(
+                    "{} has no parameter {}",
+                    effect.kind.name(),
+                    param_index + 1
+                );
                 return false;
             }
         }

@@ -511,34 +511,68 @@ mod red_zone {
         );
     }
 
-    #[test]
-    fn mirroring_and_evaluating_automation_allocates_nothing() {
+    fn sample_automation_mirror() -> Arc<cassette::core::render::MirroredAutomation> {
         use cassette::core::render::MirroredAutomation;
-        use cassette::models::{AutomationLane, AutomationTarget, Effect, EffectKind};
+        use cassette::models::{AutomationLane, AutomationTarget};
+        let mut vol = AutomationLane::new(AutomationTarget::TrackVolume);
+        vol.insert_or_update_point(0.0, 0.2, 0.0);
+        vol.insert_or_update_point(2.0, 0.9, 0.4);
+        let target = AutomationTarget::EffectParam {
+            effect_index: 0,
+            param_index: 1,
+        };
+        let mut cutoff = AutomationLane::new(target);
+        cutoff.insert_or_update_point(0.0, 0.1, 0.0);
+        cutoff.insert_or_update_point(2.0, 0.9, -0.3);
+        Arc::new(MirroredAutomation::from_lanes(&[vol, cutoff]))
+    }
 
+    fn automation_core_and_mirrors() -> (
+        RenderCore,
+        Arc<cassette::core::render::MirroredAutomation>,
+        Arc<cassette::core::render::MirroredAutomation>,
+    ) {
+        use cassette::core::render::MirroredAutomation;
+        use cassette::models::{Effect, EffectKind};
         let mut song = Song::new();
         let mut filter = Effect::new(EffectKind::Filter);
         filter.id = 1;
         song.tracks[0].effects.push(filter);
-        let mut core = RenderCore::new(&song, DEFAULT_SAMPLE_RATE);
+        let core = RenderCore::new(&song, DEFAULT_SAMPLE_RATE);
+        let a = sample_automation_mirror();
+        let b = Arc::new(MirroredAutomation::from_lanes(&[]));
+        (core, a, b)
+    }
 
-        let mut vol = AutomationLane::new(AutomationTarget::TrackVolume);
-        vol.insert_or_update_point(0.0, 0.2, 0.0);
-        vol.insert_or_update_point(2.0, 0.9, 0.4);
-        let mut cutoff = AutomationLane::new(AutomationTarget::EffectParam { effect_index: 0, param_index: 1 });
-        cutoff.insert_or_update_point(0.0, 0.1, 0.0);
-        cutoff.insert_or_update_point(2.0, 0.9, -0.3);
-
-        let (mirror_a, mirror_b) = (Arc::new(MirroredAutomation::from_lanes(&[vol, cutoff])), Arc::new(MirroredAutomation::from_lanes(&[])));
+    #[test]
+    fn mirroring_and_evaluating_automation_allocates_nothing() {
+        let (mut core, mirror_a, mirror_b) = automation_core_and_mirrors();
         let (_keep_a, _keep_b) = (mirror_a.clone(), mirror_b.clone());
         let mut out = vec![0.0f32; 512 * 2];
+        let (cmd_a, cmd_b) = (
+            RtCommand::SetAutomation {
+                track: 0,
+                automation: mirror_a,
+            },
+            RtCommand::SetAutomation {
+                track: 0,
+                automation: mirror_b,
+            },
+        );
+        let note = RtCommand::NoteOn {
+            track: 0,
+            pitch: 60,
+            velocity: 100,
+        };
 
         assert_no_alloc::assert_no_alloc(|| {
-            core.apply(RtCommand::SetAutomation { track: 0, automation: mirror_a });
-            core.apply(RtCommand::NoteOn { track: 0, pitch: 60, velocity: 100 });
+            core.apply(cmd_a);
+            core.apply(note);
             core.apply(RtCommand::Play);
-            for _ in 0..8 { core.process(&mut out); }
-            core.apply(RtCommand::SetAutomation { track: 0, automation: mirror_b });
+            for _ in 0..8 {
+                core.process(&mut out);
+            }
+            core.apply(cmd_b);
             core.process(&mut out);
         });
         assert!(out.iter().any(|s| s.abs() > 0.0));

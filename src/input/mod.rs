@@ -199,43 +199,42 @@ mod tests {
     #[test]
     fn midi_translate_handles_note_off_and_unsupported() {
         let adapter = MidiInputAdapter::new();
-        let off = MidiMessage { channel: 1, status: 0x9, note: 60, velocity: 0 };
-        let cc = MidiMessage { channel: 1, status: 0xb, note: 60, velocity: 10 };
+        let off = MidiMessage {
+            channel: 1,
+            status: 0x9,
+            note: 60,
+            velocity: 0,
+        };
+        let cc = MidiMessage {
+            channel: 1,
+            status: 0xb,
+            note: 60,
+            velocity: 10,
+        };
         assert_eq!(adapter.translate(&off), Some(Event::NoteOff { pitch: 60 }));
         assert!(adapter.translate(&cc).is_none());
     }
 
     #[test]
-    fn raw_midi_parses_notes_cc_and_pitch_bend() {
-        let mut adapter = MidiInputAdapter::new();
-        assert_eq!(
-            adapter.translate_bytes(&[0x90, 60, 100]),
-            vec![Event::NoteOn { pitch: 60, velocity: 100 }]
-        );
-        assert_eq!(adapter.translate_bytes(&[0x80, 60, 0]), vec![Event::NoteOff { pitch: 60 }]);
-        assert_eq!(
-            adapter.translate_bytes(&[0xb0, 1, 127]),
-            vec![Event::OscControl { address: "/midi/cc/1".into(), value: 1.0 }]
-        );
-        let bend = adapter.translate_bytes(&[0xe0, 0x00, 0x40]);
-        assert!(matches!(&bend[0], Event::OscControl { address, value } if address == "/midi/pitch_bend" && (*value - 0.5).abs() < 0.001));
-    }
-
-    #[test]
-    fn sustain_pedal_and_filters_work() {
-        let mut adapter = MidiInputAdapter::with_channel_filter(2);
-        assert!(adapter.translate_bytes(&[0x90, 60, 100]).is_empty());
-        assert!(adapter.translate_bytes(&[0xb2, 64, 127]).is_empty());
-        assert!(adapter.translate_bytes(&[0x82, 60, 0]).is_empty());
-        assert_eq!(adapter.translate_bytes(&[0xb2, 64, 0]), vec![Event::NoteOff { pitch: 60 }]);
-        assert!(adapter.translate_bytes(&[0xf8]).is_empty());
-    }
-
-    #[test]
     fn osc_values_are_clamped() {
         let adapter = OscInputAdapter::new();
-        let event = adapter.route(&OscMessage::Control("/x".into(), 9.0)).expect("routed");
-        assert_eq!(event, Event::OscControl { address: "/x".into(), value: 1.0 });
-        assert!(adapter.route(&OscMessage::Trigger { path: "/x".into(), args: vec![] }).is_none());
+        let event = adapter
+            .route(&OscMessage::Control("/x".into(), 9.0))
+            .expect("routed");
+        assert_eq!(
+            event,
+            Event::OscControl {
+                address: "/x".into(),
+                value: 1.0
+            }
+        );
+        assert!(
+            adapter
+                .route(&OscMessage::Trigger {
+                    path: "/x".into(),
+                    args: vec![]
+                })
+                .is_none()
+        );
     }
 }

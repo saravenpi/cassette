@@ -717,7 +717,10 @@ impl Track {
             ok && seen.insert(lane.target)
         });
         if self.automation_lanes.len() != before_len {
-            problems.push(format!("track {:?}: pruned invalid automation lane(s)", self.name));
+            problems.push(format!(
+                "track {:?}: pruned invalid automation lane(s)",
+                self.name
+            ));
         }
         if self.automation_lanes.len() > MAX_AUTOMATION_LANES {
             self.automation_lanes.truncate(MAX_AUTOMATION_LANES);
@@ -730,12 +733,18 @@ impl Track {
     fn sanitize_automation_points(&mut self, problems: &mut Vec<String>) -> Result<(), String> {
         let mut adjusted = 0;
         for lane in &mut self.automation_lanes {
-            if lane.sanitize().map_err(|err| format!("track {:?}: {err}", self.name))? {
+            if lane
+                .sanitize()
+                .map_err(|err| format!("track {:?}: {err}", self.name))?
+            {
                 adjusted += 1;
             }
         }
         if adjusted > 0 {
-            problems.push(format!("track {:?}: {adjusted} automation lane(s) clamped", self.name));
+            problems.push(format!(
+                "track {:?}: {adjusted} automation lane(s) clamped",
+                self.name
+            ));
         }
         Ok(())
     }

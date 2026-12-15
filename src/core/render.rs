@@ -225,7 +225,9 @@ impl MirroredAutomation {
             return None;
         }
         let start = lane.start as usize;
-        let end = start.saturating_add(lane.len as usize).min(self.points.len());
+        let end = start
+            .saturating_add(lane.len as usize)
+            .min(self.points.len());
         evaluate_points(&self.points[start..end], beat)
     }
 
@@ -1069,7 +1071,10 @@ impl RenderCore {
     /// A stretch also stops where the next block or note begins or a sample block
     /// ends, so each starts on its own frame rather than at the top of a buffer.
     fn begin_span(&mut self, wanted: usize) -> usize {
-        let mut span = if self.has_active_automation() { wanted.min(AUTOMATION_BLOCK_FRAMES) } else { wanted };
+        let mut span = wanted;
+        if self.has_active_automation() {
+            span = span.min(AUTOMATION_BLOCK_FRAMES);
+        }
         let mut wrapped = false;
         if let Some(end) = self.loop_end_frames() {
             if self.transport.position_frames() >= end {
@@ -1082,11 +1087,7 @@ impl RenderCore {
         }
         let from_beats = self.transport.position_beats_exact();
         if let Some(next) = self.next_event_after(from_beats, self.transport.beats_after(span)) {
-            let mut cut = (((next - from_beats) * self.transport.frames_per_beat()).floor() as usize).max(1);
-            while cut > 1 && self.transport.beats_after(cut) > next {
-                cut -= 1;
-            }
-            span = span.min(cut);
+            span = span.min(self.frames_until(from_beats, next));
         }
         if self.metronome {
             span = self.begin_metronome_span(span);
@@ -1096,6 +1097,15 @@ impl RenderCore {
         self.start_blocks(from_beats, to_beats);
         self.start_notes(from_beats, to_beats);
         span
+    }
+
+    fn frames_until(&self, from_beats: f64, next: f64) -> usize {
+        let mut cut =
+            (((next - from_beats) * self.transport.frames_per_beat()).floor() as usize).max(1);
+        while cut > 1 && self.transport.beats_after(cut) > next {
+            cut -= 1;
+        }
+        cut
     }
 
     /// The earliest block start, sample block end or note start strictly inside

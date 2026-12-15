@@ -157,7 +157,11 @@ impl AutomationLane {
                 changed = true;
             }
         }
-        if !self.points.windows(2).all(|pair| pair[0].beat <= pair[1].beat) {
+        if !self
+            .points
+            .windows(2)
+            .all(|pair| pair[0].beat <= pair[1].beat)
+        {
             self.points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
             changed = true;
         }

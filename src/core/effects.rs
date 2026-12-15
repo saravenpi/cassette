@@ -1999,7 +1999,10 @@ mod tests {
 
         let mut swap = with(&[effect(EffectKind::Utility, &[0.0, 1.0, 0.0, 4.0, 120.0])]);
         let (l, r) = swap.process(0.7, -0.3);
-        assert!((l - (-0.3)).abs() < 1e-4 && (r - 0.7).abs() < 1e-4, "{l} {r}");
+        assert!(
+            (l - (-0.3)).abs() < 1e-4 && (r - 0.7).abs() < 1e-4,
+            "{l} {r}"
+        );
     }
 
     #[test]
