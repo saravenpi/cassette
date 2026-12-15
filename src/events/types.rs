@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::models::instrument::{FilterMode, LfoTarget};
-use crate::models::{Arp, EffectKind, Note, TrackKind, WarpMode, Waveform};
+use crate::models::{Arp, AutomationTarget, EffectKind, Note, TrackKind, WarpMode, Waveform};
 
 /// A rectangle of the arrangement: a run of tracks and a span of beats.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -457,6 +457,47 @@ pub enum Event {
         index: usize,
         param: usize,
         value: f32,
+    },
+    /// Insert or update an automation breakpoint on a track's lane.
+    SetAutomationPoint {
+        track: usize,
+        target: AutomationTarget,
+        beat: f32,
+        value: f32,
+        #[serde(default)]
+        curve: f32,
+    },
+    /// Move an existing automation breakpoint to a new beat and normalized value.
+    MoveAutomationPoint {
+        track: usize,
+        target: AutomationTarget,
+        index: usize,
+        beat: f32,
+        value: f32,
+    },
+    /// Set the outgoing curve tension (`-1.0..=1.0`) of an automation breakpoint.
+    SetAutomationSegmentCurve {
+        track: usize,
+        target: AutomationTarget,
+        index: usize,
+        curve: f32,
+    },
+    /// Delete one automation breakpoint by index.
+    DeleteAutomationPoint {
+        track: usize,
+        target: AutomationTarget,
+        index: usize,
+    },
+    /// Remove all breakpoints from one automation lane.
+    ClearAutomationLane {
+        track: usize,
+        target: AutomationTarget,
+    },
+    /// Enable or bypass one automation lane without discarding its points.
+    SetAutomationLaneEnabled {
+        track: usize,
+        target: AutomationTarget,
+        enabled: bool,
     },
     /// Set master output volume.
     SetMasterVolume {

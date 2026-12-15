@@ -7,7 +7,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::models::instrument::{FilterMode, LfoTarget};
-use crate::models::{Arp, EffectKind, LoopRegion, Note, ParamUnit, TrackKind, WarpMode};
+use crate::models::{
+    Arp, AutomationLane, EffectKind, LoopRegion, Note, ParamUnit, TrackKind, WarpMode,
+};
 
 /// Session cursor: which block of which track is selected. A block index equal
 /// to the track's block count means "no block", the state a fresh track is in.
@@ -154,6 +156,9 @@ pub struct TrackView {
     pub notes_revision: u64,
     /// Insert effects, in signal order.
     pub effects: Vec<EffectView>,
+    /// Parameter automation lanes on this track.
+    #[serde(default)]
+    pub automation_lanes: Vec<AutomationLane>,
     /// Whether the instrument sounds; a bypassed one is silent.
     pub instrument_enabled: bool,
     pub cutoff: f32,
@@ -351,6 +356,7 @@ mod tests {
             color_index: 0,
             notes_revision: 0,
             effects: Vec::new(),
+            automation_lanes: Vec::new(),
             instrument_enabled: true,
             cutoff: 20_000.0,
             resonance: 0.0,

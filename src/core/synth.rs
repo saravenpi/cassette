@@ -8,6 +8,7 @@ use rtrb::{Consumer, Producer};
 
 use crate::core::effects::{EffectHandoff, EffectInstance, TrackEffects};
 use crate::core::meter::LevelMeter;
+use crate::core::render::MirroredAutomation;
 use crate::core::sample::{NO_SLOT, SampleMsg, SamplePool, SampleTable, Slot};
 use crate::core::{MAX_TRACKS, MAX_VOICES};
 use crate::models::instrument::{FilterMode, LfoTarget};
@@ -986,6 +987,10 @@ struct TrackVoices {
     rates: EnvRates,
     volume: f32,
     pan: f32,
+    auto_volume: Option<f32>,
+    auto_pan: Option<f32>,
+    smoothed_volume: f32,
+    smoothed_pan: f32,
     muted: bool,
     solo: bool,
     enabled_gain: f32,
@@ -1003,6 +1008,10 @@ impl TrackVoices {
             rates: EnvRates::from(&instrument, sample_rate),
             volume: 0.8,
             pan: 0.0,
+            auto_volume: None,
+            auto_pan: None,
+            smoothed_volume: 0.8,
+            smoothed_pan: 0.0,
             muted: false,
             solo: false,
             enabled_gain: if instrument.enabled { 1.0 } else { 0.0 },
@@ -1109,6 +1118,7 @@ pub struct SynthEngine {
     current_frame_outputs: [(f32, f32); MAX_TRACKS],
     scope_track: Option<usize>,
     scope_sample: f32,
+    mix_smooth: f32,
 }
 
 impl SynthEngine {
@@ -1149,6 +1159,7 @@ impl SynthEngine {
             current_frame_outputs: [(0.0, 0.0); MAX_TRACKS],
             scope_track: None,
             scope_sample: 0.0,
+            mix_smooth: 1.0 - (-1.0 / (0.005 * sr).max(1.0)).exp(),
         }
     }
 
@@ -1250,6 +1261,10 @@ impl SynthEngine {
         t.set_instrument(instrument, sr);
         t.volume = volume.clamp(0.0, 1.0);
         t.pan = pan.clamp(-1.0, 1.0);
+        t.auto_volume = None;
+        t.auto_pan = None;
+        t.smoothed_volume = t.volume;
+        t.smoothed_pan = t.pan;
         t.muted = muted;
         t.solo = solo;
         self.update_solo();
@@ -1272,9 +1287,50 @@ impl SynthEngine {
         let t = &mut self.tracks[track];
         t.volume = volume.clamp(0.0, 1.0);
         t.pan = pan.clamp(-1.0, 1.0);
+        if t.auto_volume.is_none() {
+            t.smoothed_volume = t.volume;
+        }
+        if t.auto_pan.is_none() {
+            t.smoothed_pan = t.pan;
+        }
         t.muted = muted;
         t.solo = solo;
         self.update_solo();
+    }
+
+    /// Set automated volume and pan overrides for one track without mutating
+    /// its static mixer settings. When `snap` is true, smoothers jump directly
+    /// to the target value.
+    pub fn set_track_automation_mix(
+        &mut self,
+        track: usize,
+        volume: Option<f32>,
+        pan: Option<f32>,
+        snap: bool,
+    ) {
+        if track >= MAX_TRACKS {
+            return;
+        }
+        let t = &mut self.tracks[track];
+        t.auto_volume = volume.map(|v| v.clamp(0.0, 1.0));
+        t.auto_pan = pan.map(|p| p.clamp(-1.0, 1.0));
+        if snap {
+            t.smoothed_volume = t.auto_volume.unwrap_or(t.volume);
+            t.smoothed_pan = t.auto_pan.unwrap_or(t.pan);
+        }
+    }
+
+    /// Apply effect parameter automation for one track at `beat`.
+    pub fn apply_track_effect_automation(
+        &mut self,
+        track: usize,
+        automation: Option<&MirroredAutomation>,
+        beat: f32,
+    ) {
+        if track >= MAX_TRACKS {
+            return;
+        }
+        self.tracks[track].effects.apply_automation(automation, beat);
     }
 
     /// Hand the engine the control thread's end of the sample ring.
@@ -1849,6 +1905,7 @@ impl SynthEngine {
             active_voices,
             tempo,
             pool,
+            mix_smooth,
             ..
         } = self;
 
@@ -1985,15 +2042,20 @@ impl SynthEngine {
                 *track_count,
             );
             self.current_frame_outputs[ti] = (l, r);
-            let magnitude = l.abs().max(r.abs()) * track.volume;
+            let target_vol = track.auto_volume.unwrap_or(track.volume);
+            let target_pan = track.auto_pan.unwrap_or(track.pan);
+            track.smoothed_volume += (target_vol - track.smoothed_volume) * *mix_smooth;
+            track.smoothed_pan += (target_pan - track.smoothed_pan) * *mix_smooth;
+
+            let magnitude = l.abs().max(r.abs()) * track.smoothed_volume;
             if magnitude > peaks[ti] {
                 peaks[ti] = magnitude;
             }
 
             let audible = !track.muted && (!*any_solo || track.solo);
             if audible {
-                let gain = track.volume;
-                let pan = track.pan;
+                let gain = track.smoothed_volume;
+                let pan = track.smoothed_pan;
                 sum_l += l * gain * (0.5 * (1.0 - pan));
                 sum_r += r * gain * (0.5 * (1.0 + pan));
             }

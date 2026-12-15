@@ -10,7 +10,10 @@ use crate::core::audio::SharedState;
 use crate::core::effects::{EffectHandoff, EffectInstance};
 use crate::core::sample::{NO_SLOT, SampleMsg, SampleTable, Slot};
 use crate::core::synth::{SampleCue, SynthEngine};
-use crate::models::{EffectChain, LoopRegion, Song, WarpMode};
+use crate::models::{
+    AutomationLane, AutomationPoint, AutomationTarget, EffectChain, LoopRegion, Song, WarpMode,
+    evaluate_points, normalized_to_pan,
+};
 use crate::utils::time::Tempo;
 use std::sync::Arc;
 
@@ -20,6 +23,8 @@ pub const EVENT_PITCH: u8 = 255;
 
 /// Beats in one bar; the metronome accents the first of each.
 const BEATS_PER_BAR: u64 = 4;
+/// Control-rate evaluation block size in frames when automation is active.
+const AUTOMATION_BLOCK_FRAMES: usize = 64;
 /// Length of one metronome click, in seconds.
 const CLICK_SECONDS: f32 = 0.015;
 /// Time constant of the click's exponential decay, in seconds.
@@ -174,6 +179,68 @@ impl MirroredNote {
     }
 }
 
+/// One mirrored automation lane descriptor indexing into a flat points buffer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MirroredAutomationLane {
+    pub target: AutomationTarget,
+    pub enabled: bool,
+    pub start: u32,
+    pub len: u32,
+}
+
+/// All automation lanes for one track flattened into two contiguous slices so
+/// the audio thread swaps one `Arc` with zero allocations.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MirroredAutomation {
+    pub lanes: Box<[MirroredAutomationLane]>,
+    pub points: Box<[AutomationPoint]>,
+}
+
+impl MirroredAutomation {
+    /// Flatten a track's automation lanes on the control thread.
+    pub fn from_lanes(lanes: &[AutomationLane]) -> Self {
+        let mut flat_lanes = Vec::with_capacity(lanes.len());
+        let total_points: usize = lanes.iter().map(|lane| lane.points.len()).sum();
+        let mut flat_points = Vec::with_capacity(total_points);
+        for lane in lanes {
+            let start = flat_points.len() as u32;
+            flat_points.extend_from_slice(&lane.points);
+            let len = lane.points.len() as u32;
+            flat_lanes.push(MirroredAutomationLane {
+                target: lane.target,
+                enabled: lane.enabled,
+                start,
+                len,
+            });
+        }
+        Self {
+            lanes: flat_lanes.into_boxed_slice(),
+            points: flat_points.into_boxed_slice(),
+        }
+    }
+
+    /// Evaluate one mirrored lane at `beat`, returning a normalized `0.0..=1.0` value.
+    pub fn evaluate_lane(&self, lane: &MirroredAutomationLane, beat: f32) -> Option<f32> {
+        if !lane.enabled || lane.len == 0 {
+            return None;
+        }
+        let start = lane.start as usize;
+        let end = start.saturating_add(lane.len as usize).min(self.points.len());
+        evaluate_points(&self.points[start..end], beat)
+    }
+
+    /// Evaluate the lane matching `target` at `beat`.
+    pub fn evaluate_target(&self, target: AutomationTarget, beat: f32) -> Option<f32> {
+        let lane = self.lanes.iter().find(|lane| lane.target == target)?;
+        self.evaluate_lane(lane, beat)
+    }
+
+    /// Whether at least one enabled lane holds breakpoints.
+    pub fn has_active(&self) -> bool {
+        self.lanes.iter().any(|lane| lane.enabled && lane.len > 0)
+    }
+}
+
 /// Every message the control side can send into the audio thread.
 ///
 /// `SetBlocks` and `SetNotes` carry an `Arc` slice, built on the sending side. The sender
@@ -200,6 +267,11 @@ pub enum RtCommand {
     SetNotes {
         track: u8,
         notes: Arc<[MirroredNote]>,
+    },
+    /// Replace one track's automation mirror outright.
+    SetAutomation {
+        track: u8,
+        automation: Arc<MirroredAutomation>,
     },
     SetTrackCount {
         count: u8,
@@ -393,6 +465,8 @@ pub struct RenderCore {
     blocks: [Option<Arc<[MirroredBlock]>>; MAX_TRACKS],
     /// One note mirror per track, swapped lock-free via `Arc`.
     notes: [Option<Arc<[MirroredNote]>>; MAX_TRACKS],
+    /// One automation mirror per track, swapped lock-free via `Arc`.
+    automation: [Option<Arc<MirroredAutomation>>; MAX_TRACKS],
     /// End of the last mirrored block, in beats; the loop wraps here.
     song_end_beats: f32,
     /// Loop region in beats; the whole song while the end is not past the start.
@@ -437,6 +511,7 @@ impl RenderCore {
             transport: Transport::new(song.bpm(), sample_rate),
             blocks: [const { None }; MAX_TRACKS],
             notes: [const { None }; MAX_TRACKS],
+            automation: [const { None }; MAX_TRACKS],
             song_end_beats: 0.0,
             loop_start_beats: song.loop_region().map_or(0.0, |r| r.start_beats),
             loop_end_beats: song.loop_region().map_or(0.0, |r| r.end_beats),
@@ -447,7 +522,15 @@ impl RenderCore {
             active_block: [None; MAX_TRACKS],
             shared: None,
         };
+        for (i, track) in song.tracks.iter().take(MAX_TRACKS).enumerate() {
+            if !track.automation_lanes.is_empty() {
+                core.automation[i] = Some(Arc::new(MirroredAutomation::from_lanes(
+                    &track.automation_lanes,
+                )));
+            }
+        }
         core.set_tempo(song.bpm());
+        core.apply_automation(0.0, true);
         core
     }
 
@@ -579,6 +662,47 @@ impl RenderCore {
         self.follow_notes(track);
     }
 
+    /// Replace one track's automation mirror.
+    pub fn set_automation(&mut self, track: usize, lanes: &[AutomationLane]) {
+        self.set_automation_arc(track, Arc::new(MirroredAutomation::from_lanes(lanes)));
+    }
+
+    fn set_automation_arc(&mut self, track: usize, automation: Arc<MirroredAutomation>) {
+        let Some(slot) = self.automation.get_mut(track) else {
+            return;
+        };
+        *slot = Some(automation);
+        let beat = self.transport.position_beats();
+        let snap = !self.transport.is_playing();
+        self.apply_track_automation(track, beat, snap);
+    }
+
+    fn has_active_automation(&self) -> bool {
+        self.automation[..self.synth.track_count()]
+            .iter()
+            .any(|slot| slot.as_deref().is_some_and(MirroredAutomation::has_active))
+    }
+
+    fn apply_track_automation(&mut self, track: usize, beat: f32, snap: bool) {
+        if track >= self.synth.track_count() {
+            return;
+        }
+        let auto = self.automation[track].as_deref();
+        let auto_vol = auto.and_then(|a| a.evaluate_target(AutomationTarget::TrackVolume, beat));
+        let auto_pan = auto
+            .and_then(|a| a.evaluate_target(AutomationTarget::TrackPan, beat))
+            .map(normalized_to_pan);
+        self.synth
+            .set_track_automation_mix(track, auto_vol, auto_pan, snap);
+        self.synth.apply_track_effect_automation(track, auto, beat);
+    }
+
+    fn apply_automation(&mut self, beat: f32, snap: bool) {
+        for track in 0..self.synth.track_count() {
+            self.apply_track_automation(track, beat, snap);
+        }
+    }
+
     fn refresh_song_end(&mut self) {
         let mut end = 0.0f32;
         for track in 0..self.synth.track_count() {
@@ -604,10 +728,14 @@ impl RenderCore {
             RtCommand::AllNotesOff => self.synth.all_notes_off(),
             RtCommand::SetBlocks { track, blocks } => self.set_blocks_arc(track as usize, blocks),
             RtCommand::SetNotes { track, notes } => self.set_notes_arc(track as usize, notes),
+            RtCommand::SetAutomation { track, automation } => {
+                self.set_automation_arc(track as usize, automation)
+            }
             RtCommand::SetTrackCount { count } => {
                 self.synth.set_track_count(count as usize);
                 self.blocks.fill(None);
                 self.notes.fill(None);
+                self.automation.fill(None);
                 self.active_block.fill(None);
                 self.song_end_beats = 0.0;
             }
@@ -617,10 +745,12 @@ impl RenderCore {
                 if track < count && count > 1 {
                     self.blocks[track..count].rotate_left(1);
                     self.notes[track..count].rotate_left(1);
+                    self.automation[track..count].rotate_left(1);
                     self.active_block[track..count].rotate_left(1);
                     let last = count - 1;
                     self.blocks[last] = None;
                     self.notes[last] = None;
+                    self.automation[last] = None;
                     self.active_block[last] = None;
                     self.refresh_song_end();
                     self.synth.delete_track(track);
@@ -634,10 +764,12 @@ impl RenderCore {
                     if from < to {
                         self.blocks[from..=to].rotate_left(1);
                         self.notes[from..=to].rotate_left(1);
+                        self.automation[from..=to].rotate_left(1);
                         self.active_block[from..=to].rotate_left(1);
                     } else {
                         self.blocks[to..=from].rotate_right(1);
                         self.notes[to..=from].rotate_right(1);
+                        self.automation[to..=from].rotate_right(1);
                         self.active_block[to..=from].rotate_right(1);
                     }
                     self.synth.move_track(from, to);
@@ -669,6 +801,7 @@ impl RenderCore {
                 self.transport.seek_beats(beats);
                 self.active_block.fill(None);
                 self.synth.all_notes_off();
+                self.apply_automation(self.transport.position_beats(), true);
             }
             RtCommand::Play => {
                 self.cancel_count_in();
@@ -679,9 +812,15 @@ impl RenderCore {
                 self.transport.stop();
                 self.active_block.fill(None);
                 self.synth.all_notes_off();
+                self.apply_automation(0.0, true);
             }
             RtCommand::SetEffects { track, chain } => {
-                self.synth.set_effects(track as usize, &chain)
+                self.synth.set_effects(track as usize, &chain);
+                self.apply_track_automation(
+                    track as usize,
+                    self.transport.position_beats(),
+                    !self.transport.is_playing(),
+                );
             }
             RtCommand::SetMasterEffects { chain } => self.synth.set_master_effects(chain),
             RtCommand::SetMasterVolume { volume } => self.synth.set_master_volume(volume),
@@ -853,19 +992,20 @@ impl RenderCore {
     /// A stretch also stops where the next block or note begins or a sample block
     /// ends, so each starts on its own frame rather than at the top of a buffer.
     fn begin_span(&mut self, wanted: usize) -> usize {
-        let mut span = wanted;
+        let mut span = if self.has_active_automation() { wanted.min(AUTOMATION_BLOCK_FRAMES) } else { wanted };
+        let mut wrapped = false;
         if let Some(end) = self.loop_end_frames() {
             if self.transport.position_frames() >= end {
                 self.transport.seek_beats(self.loop_span().0);
                 self.active_block.fill(None);
                 self.synth.release_timeline_notes();
+                wrapped = true;
             }
             span = span.min(end.saturating_sub(self.transport.position_frames()).max(1) as usize);
         }
         let from_beats = self.transport.position_beats_exact();
         if let Some(next) = self.next_event_after(from_beats, self.transport.beats_after(span)) {
-            let frames = ((next - from_beats) * self.transport.frames_per_beat()).floor() as usize;
-            let mut cut = frames.max(1);
+            let mut cut = (((next - from_beats) * self.transport.frames_per_beat()).floor() as usize).max(1);
             while cut > 1 && self.transport.beats_after(cut) > next {
                 cut -= 1;
             }
@@ -875,6 +1015,7 @@ impl RenderCore {
             span = self.begin_metronome_span(span);
         }
         let to_beats = self.transport.beats_after(span);
+        self.apply_automation(from_beats as f32, wrapped);
         self.start_blocks(from_beats, to_beats);
         self.start_notes(from_beats, to_beats);
         span

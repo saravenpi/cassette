@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Effect, MAX_EFFECTS};
+use super::{AutomationLane, AutomationTarget, Effect, MAX_AUTOMATION_LANES, MAX_EFFECTS};
 
 use crate::models::{Arp, Instrument, MAX_NOTES_PER_BLOCK, Note};
 
@@ -366,6 +366,18 @@ fn clamp_start(beats: f32) -> f32 {
     finite_or(beats, 0.0).clamp(0.0, MAX_START_BEATS)
 }
 
+fn moved_index(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        to
+    } else if from < to && index > from && index <= to {
+        index - 1
+    } else if to < from && index >= to && index < from {
+        index + 1
+    } else {
+        index
+    }
+}
+
 fn clamp_length(beats: f32) -> f32 {
     finite_or(beats, Block::DEFAULT_LENGTH_BEATS).clamp(Block::MIN_LENGTH_BEATS, MAX_LENGTH_BEATS)
 }
@@ -393,6 +405,9 @@ pub struct Track {
     /// The arpeggiator in front of the instrument.
     #[serde(default)]
     pub arp: Arp,
+    /// Parameter automation lanes on this track.
+    #[serde(default)]
+    pub automation_lanes: Vec<AutomationLane>,
     /// Numbers handed to new blocks. It only ever rises, so a lane's automatic
     /// names stay unique even after a block is deleted.
     next_block_number: u32,
@@ -413,6 +428,7 @@ impl Track {
             effects: Vec::new(),
             color_index: None,
             arp: Arp::default(),
+            automation_lanes: Vec::new(),
             next_block_number: 1,
         }
     }
@@ -634,7 +650,89 @@ impl Track {
             problems.push(format!("track {:?}: arpeggiator clamped", self.name));
         }
         problems.extend(self.sanitize_effects());
+        problems.extend(self.sanitize_automation()?);
         Ok(problems)
+    }
+
+    /// Shift `EffectParam` automation targets when an effect is inserted at `at`.
+    pub fn remap_automation_effect_inserted(&mut self, at: usize) {
+        for lane in &mut self.automation_lanes {
+            if let AutomationTarget::EffectParam { effect_index, .. } = &mut lane.target
+                && *effect_index >= at
+            {
+                *effect_index += 1;
+            }
+        }
+    }
+
+    /// Prune and shift `EffectParam` automation targets when the effect at `index` is removed.
+    pub fn remap_automation_effect_removed(&mut self, index: usize) {
+        self.automation_lanes.retain(|lane| {
+            !matches!(
+                lane.target,
+                AutomationTarget::EffectParam { effect_index, .. } if effect_index == index
+            )
+        });
+        for lane in &mut self.automation_lanes {
+            if let AutomationTarget::EffectParam { effect_index, .. } = &mut lane.target
+                && *effect_index > index
+            {
+                *effect_index -= 1;
+            }
+        }
+    }
+
+    /// Update `EffectParam` automation targets when an effect moves from `from` to `to`.
+    pub fn remap_automation_effect_moved(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        for lane in &mut self.automation_lanes {
+            if let AutomationTarget::EffectParam { effect_index, .. } = &mut lane.target {
+                *effect_index = moved_index(*effect_index, from, to);
+            }
+        }
+    }
+
+    fn sanitize_automation(&mut self) -> Result<Vec<String>, String> {
+        let mut problems = Vec::new();
+        let before_len = self.automation_lanes.len();
+        let mut seen = std::collections::HashSet::new();
+        let effects = &self.effects;
+        self.automation_lanes.retain(|lane| {
+            let ok = match lane.target {
+                AutomationTarget::TrackVolume | AutomationTarget::TrackPan => true,
+                AutomationTarget::EffectParam {
+                    effect_index,
+                    param_index,
+                } => effects
+                    .get(effect_index)
+                    .is_some_and(|fx| param_index < fx.kind.spec().len()),
+            };
+            ok && seen.insert(lane.target)
+        });
+        if self.automation_lanes.len() != before_len {
+            problems.push(format!("track {:?}: pruned invalid automation lane(s)", self.name));
+        }
+        if self.automation_lanes.len() > MAX_AUTOMATION_LANES {
+            self.automation_lanes.truncate(MAX_AUTOMATION_LANES);
+            problems.push(format!("track {:?}: truncated automation lanes", self.name));
+        }
+        self.sanitize_automation_points(&mut problems)?;
+        Ok(problems)
+    }
+
+    fn sanitize_automation_points(&mut self, problems: &mut Vec<String>) -> Result<(), String> {
+        let mut adjusted = 0;
+        for lane in &mut self.automation_lanes {
+            if lane.sanitize().map_err(|err| format!("track {:?}: {err}", self.name))? {
+                adjusted += 1;
+            }
+        }
+        if adjusted > 0 {
+            problems.push(format!("track {:?}: {adjusted} automation lane(s) clamped", self.name));
+        }
+        Ok(())
     }
 
     /// Keep at most [`MAX_EFFECTS`] effects, with every parameter inside its spec.
@@ -894,5 +992,35 @@ mod tests {
         keys.notes = vec![note(f32::NAN, 1.0)];
         track.blocks = vec![keys];
         assert!(track.sanitize(8).is_err());
+    }
+
+    #[test]
+    fn a_track_saved_without_automation_lanes_loads_cleanly() {
+        let mut json = serde_json::to_value(midi()).expect("serialize");
+        json.as_object_mut()
+            .expect("object")
+            .remove("automationLanes");
+        let track: Track = serde_json::from_value(json).expect("old track loads");
+        assert!(track.automation_lanes.is_empty());
+    }
+
+    #[test]
+    fn sanitize_prunes_invalid_effect_automation_lanes() {
+        let mut track = midi();
+        let mut valid = AutomationLane::new(AutomationTarget::TrackVolume);
+        valid.insert_or_update_point(1.0, 0.5, 0.0);
+        let mut invalid = AutomationLane::new(AutomationTarget::EffectParam {
+            effect_index: 0,
+            param_index: 0,
+        });
+        invalid.insert_or_update_point(0.0, 0.5, 0.0);
+        track.automation_lanes = vec![valid, invalid];
+        let problems = track.sanitize(8).expect("finite track");
+        assert_eq!(track.automation_lanes.len(), 1);
+        assert_eq!(
+            track.automation_lanes[0].target,
+            AutomationTarget::TrackVolume
+        );
+        assert!(problems.iter().any(|p| p.contains("automation")));
     }
 }

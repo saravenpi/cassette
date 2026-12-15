@@ -156,8 +156,10 @@ impl App {
         effect.id = id;
         let at = index.map_or(lane_len, |index| index.min(lane_len));
         self.song.tracks[track].effects.insert(at, effect);
+        self.song.tracks[track].remap_automation_effect_inserted(at);
         self.select_track(track);
         self.push_effects(track);
+        self.push_automation(track);
         self.status = format!("{} added to track {}", kind.name(), track + 1);
     }
 
@@ -225,8 +227,10 @@ impl App {
         }
         let at = index.map_or(lane_len, |idx| (idx + 1).min(lane_len));
         self.song.tracks[track].effects.insert(at, effect);
+        self.song.tracks[track].remap_automation_effect_inserted(at);
         self.select_track(track);
         self.push_effects(track);
+        self.push_automation(track);
         self.status = format!("{} pasted to track {}", kind.name(), track + 1);
     }
 
@@ -262,7 +266,9 @@ impl App {
         copy.id = self.song.next_effect_id();
         let at = index + 1;
         self.song.tracks[track].effects.insert(at, copy);
+        self.song.tracks[track].remap_automation_effect_inserted(at);
         self.push_effects(track);
+        self.push_automation(track);
         self.status = format!(
             "duplicated {}",
             self.song.tracks[track].effects[at].kind.name()
@@ -277,9 +283,14 @@ impl App {
         let removed = if track == MASTER_TRACK {
             self.song.master_effects.remove(index)
         } else {
-            self.song.tracks[track].effects.remove(index)
+            let removed = self.song.tracks[track].effects.remove(index);
+            self.song.tracks[track].remap_automation_effect_removed(index);
+            removed
         };
         self.push_effects(track);
+        if track != MASTER_TRACK {
+            self.push_automation(track);
+        }
         self.status = format!("{} removed", removed.kind.name());
     }
 
@@ -299,9 +310,13 @@ impl App {
             let to = to.min(effects.len() - 1);
             let effect = effects.remove(from);
             effects.insert(to, effect);
+            self.song.tracks[track].remap_automation_effect_moved(from, to);
             (to + 1, effect.kind.name())
         };
         self.push_effects(track);
+        if track != MASTER_TRACK {
+            self.push_automation(track);
+        }
         self.status = format!("{} moved to slot {}", effect_name, to_slot);
     }
 
