@@ -1,8 +1,9 @@
 <script lang="ts">
 	import { specFor } from '$lib/chain';
 	import { formatFreq, freqToX, xToFreq } from '$lib/eqEight';
+	import { trackColor } from '$lib/palette';
 	import { session } from '$lib/session.svelte';
-	import type { EffectView } from '$lib/wire';
+	import { MASTER_TRACK, type EffectView } from '$lib/wire';
 	import Knob from './Knob.svelte';
 
 	interface Props {
@@ -19,6 +20,11 @@
 
 	const catalog = $derived(session.snapshot?.effectCatalog ?? []);
 	const spec = $derived(specFor(catalog, effect.kind));
+	const accent = $derived(
+		index === MASTER_TRACK
+			? 'var(--green)'
+			: trackColor(session.snapshot?.tracks[index]?.colorIndex ?? 0)
+	);
 	const mode = $derived(Math.round(effect.params[0] ?? 0));
 	const cutoff = $derived(effect.params[1] ?? 2000);
 	const resonance = $derived(effect.params[2] ?? 0.2);
@@ -97,7 +103,7 @@
 	}
 </script>
 
-<div class="filter-view">
+<div class="filter-view" style="--fx-accent: {accent}">
 	<div class="graph-box">
 		<svg
 			bind:this={svgEl}
@@ -110,6 +116,9 @@
 			onpointerup={onPointerUp}
 			onpointercancel={onPointerUp}
 		>
+			{#each [100, 1000, 10000] as hz (hz)}
+				<line x1={freqToX(hz, W)} y1="0" x2={freqToX(hz, W)} y2={H} class="grid-line" />
+			{/each}
 			<line x1="0" y1={dbToY(0)} x2={W} y2={dbToY(0)} class="zero-line" />
 			<path d={areaPath} class="curve-fill" />
 			<path d={curvePath} class="curve-stroke" />
@@ -154,92 +163,19 @@
 </div>
 
 <style>
-	.filter-view {
-		display: flex;
-		flex-direction: column;
-		gap: 6px;
-		height: 100%;
-		min-width: 214px;
-	}
-
-	.graph-box {
-		flex: 1;
-		min-height: 70px;
-		background: var(--surface-recessed);
-		border: 1px solid var(--border-subtle);
-		overflow: hidden;
-	}
-
-	.filter-svg {
-		width: 100%;
-		height: 100%;
-		display: block;
-		cursor: crosshair;
-	}
-
-	.zero-line {
-		stroke: var(--border);
-		stroke-width: 0.75;
-		stroke-dasharray: 2 2;
-	}
-
-	.curve-fill {
-		fill: var(--green);
-		opacity: 0.14;
-	}
-
-	.curve-stroke {
-		fill: none;
-		stroke: var(--green);
-		stroke-width: 1.5;
-	}
-
-	.node {
-		fill: var(--green);
-		stroke: var(--surface-recessed);
-		stroke-width: 1.5;
-	}
-
-	.readout {
-		font-size: 8px;
-		font-family: var(--font-mono);
-		fill: var(--ink-dim);
-		pointer-events: none;
-	}
-
-	.controls {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 6px;
-		flex: none;
-	}
-
-	.mode-seg {
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-	}
-
-	.mode-btn {
-		padding: 2px 6px;
-		font-size: 9px;
-		font-family: var(--font-mono);
-		color: var(--ink-dim);
-		background: var(--surface-recessed);
-		border: 1px solid var(--border-subtle);
-		cursor: pointer;
-	}
-
-	.mode-btn[aria-pressed='true'] {
-		color: var(--surface-recessed);
-		background: var(--green);
-		border-color: var(--green);
-	}
-
-	.knobs {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-	}
+	.filter-view { display: flex; flex-direction: column; gap: 6px; height: 100%; min-width: 214px; }
+	.graph-box { flex: 1; min-height: 70px; background: #090909; border: 1px solid var(--border-subtle); overflow: hidden; }
+	.filter-svg { width: 100%; height: 100%; display: block; cursor: crosshair; }
+	.grid-line { stroke: var(--grid-minor); stroke-width: 0.75; stroke-dasharray: 2 2; }
+	.zero-line { stroke: var(--grid-major); stroke-width: 0.75; stroke-dasharray: 2 2; }
+	.curve-fill { fill: var(--fx-accent); opacity: 0.16; }
+	.curve-stroke { fill: none; stroke: var(--fx-accent); stroke-width: 1.5; }
+	.node { fill: var(--fx-accent); stroke: #090909; stroke-width: 1.5; }
+	.readout { font-size: 8px; fill: var(--dim); pointer-events: none; }
+	.controls { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex: none; }
+	.mode-seg { display: flex; flex-direction: column; gap: 2px; }
+	.mode-btn { height: 20px; padding: 0 6px; font-size: 9px; color: var(--dim); background: #090909; border: 1px solid var(--border-subtle); cursor: pointer; }
+	.mode-btn:hover:not(:disabled) { filter: none; color: var(--text); border-color: var(--border); }
+	.mode-btn[aria-pressed='true'] { color: var(--on-green); background: var(--fx-accent); border-color: var(--fx-accent); }
+	.knobs { display: flex; align-items: center; gap: 6px; }
 </style>

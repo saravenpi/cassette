@@ -974,71 +974,122 @@ impl BitCrusher {
     }
 }
 
-/// Gain, stereo width and pan utility. `Left` and `Right` keep one channel and
-/// silence the other, so they are audible on a track's mono signal too.
+/// Gain, stereo width, channel routing, phase, bass mono and DC utility.
 pub struct Utility {
     gain: Smoothed,
     width: Smoothed,
     pan: Smoothed,
     mode: u8,
-    bass_mono_freq: Smoothed,
-    sample_rate: f32,
-    bass_mono_state: f32,
+    mono: bool,
+    bass_mono: bool,
+    bass_hp: Biquad,
+    phase_l: bool,
+    phase_r: bool,
+    dc_filter: bool,
+    dc_r: f32,
+    dc_x_l: f32,
+    dc_y_l: f32,
+    dc_x_r: f32,
+    dc_y_r: f32,
 }
 
 impl Utility {
     fn new(sample_rate: f32) -> Self {
+        let sr = sample_rate.max(1.0);
+        let mut bass_hp = Biquad::IDENTITY;
+        bass_hp.target = rbj(Shape::HighPass, 120.0, SHELF_Q as f32, 0.0, sr);
+        bass_hp.reset();
         Self {
             gain: Smoothed::at(1.0),
             width: Smoothed::at(1.0),
             pan: Smoothed::at(0.0),
             mode: 0,
-            bass_mono_freq: Smoothed::at(0.0),
-            sample_rate,
-            bass_mono_state: 0.0,
+            mono: false,
+            bass_mono: false,
+            bass_hp,
+            phase_l: false,
+            phase_r: false,
+            dc_filter: false,
+            dc_r: 1.0 - (std::f32::consts::TAU * 5.0 / sr).min(0.5),
+            dc_x_l: 0.0,
+            dc_y_l: 0.0,
+            dc_x_r: 0.0,
+            dc_y_r: 0.0,
         }
     }
 
     fn configure(&mut self, effect: &Effect, sample_rate: f32) {
-        self.sample_rate = sample_rate;
+        let sr = sample_rate.max(1.0);
         self.gain.set(db_to_gain(param(effect, 0)));
-        self.width.set(param(effect, 1).clamp(0.0, 4.0));
+        self.width.set(param(effect, 1).clamp(0.0, 2.0));
         self.pan.set(param(effect, 2).clamp(-1.0, 1.0));
-        self.mode = param(effect, 3).round().clamp(0.0, 3.0) as u8;
-        self.bass_mono_freq.set(param(effect, 4).clamp(0.0, 500.0));
+        self.mode = param(effect, 3).round().clamp(0.0, 4.0) as u8;
+        let bass_freq = param(effect, 4).clamp(50.0, 500.0);
+        self.bass_hp.target = rbj(Shape::HighPass, bass_freq, SHELF_Q as f32, 0.0, sr);
+        self.mono = param(effect, 5) >= 0.5;
+        self.bass_mono = param(effect, 6) >= 0.5;
+        self.phase_l = param(effect, 7) >= 0.5;
+        self.phase_r = param(effect, 8) >= 0.5;
+        self.dc_filter = param(effect, 9) >= 0.5;
+        self.dc_r = 1.0 - (std::f32::consts::TAU * 5.0 / sr).min(0.5);
     }
 
     fn reset(&mut self) {
         self.gain.snap();
         self.width.snap();
         self.pan.snap();
-        self.bass_mono_freq.snap();
-        self.bass_mono_state = 0.0;
+        self.bass_hp.reset();
+        self.dc_x_l = 0.0;
+        self.dc_y_l = 0.0;
+        self.dc_x_r = 0.0;
+        self.dc_y_r = 0.0;
+    }
+
+    fn apply_dc(&mut self, l: f32, r: f32) -> (f32, f32) {
+        if !self.dc_filter {
+            return (l, r);
+        }
+        let yl = flush(l - self.dc_x_l + self.dc_r * self.dc_y_l);
+        let yr = flush(r - self.dc_x_r + self.dc_r * self.dc_y_r);
+        self.dc_x_l = l;
+        self.dc_y_l = yl;
+        self.dc_x_r = r;
+        self.dc_y_r = yr;
+        (yl, yr)
+    }
+
+    fn apply_stereo(&mut self, l: f32, r: f32, width: f32, k: f32) -> (f32, f32) {
+        if self.mono || self.mode == 1 {
+            let m = (l + r) * 0.5;
+            return (m, m);
+        }
+        if self.mode == 2 || self.mode == 3 {
+            return (l, r);
+        }
+        let mid = (l + r) * 0.5;
+        let mut side = (l - r) * 0.5;
+        if self.bass_mono {
+            side = self.bass_hp.process(side, 0.0, k).0;
+        }
+        side *= width;
+        (mid + side, mid - side)
     }
 
     fn process(&mut self, l: f32, r: f32, k: f32) -> (f32, f32) {
+        let width = self.width.next(k);
+        let pan = self.pan.next(k);
+        let gain = self.gain.next(k);
+        let (l, r) = self.apply_dc(l, r);
+        let l = if self.phase_l { -l } else { l };
+        let r = if self.phase_r { -r } else { r };
         let (l, r) = match self.mode {
             1 => ((l + r) * 0.5, (l + r) * 0.5),
             2 => (l, 0.0),
             3 => (0.0, r),
+            4 => (r, l),
             _ => (l, r),
         };
-        let mid = (l + r) * 0.5;
-        let mut side = (l - r) * 0.5;
-        let bass_freq = self.bass_mono_freq.next(k);
-        if bass_freq > 20.0 {
-            let alpha =
-                1.0 - (-std::f32::consts::TAU * bass_freq / self.sample_rate.max(1.0)).exp();
-            self.bass_mono_state += alpha * (side - self.bass_mono_state);
-            self.bass_mono_state = flush(self.bass_mono_state);
-            side -= self.bass_mono_state;
-        }
-        let width = self.width.next(k);
-        side *= width;
-        let ms_l = mid + side;
-        let ms_r = mid - side;
-        let pan = self.pan.next(k);
-        let gain = self.gain.next(k);
+        let (ms_l, ms_r) = self.apply_stereo(l, r, width, k);
         let pan_l = if pan > 0.0 { 1.0 - pan } else { 1.0 };
         let pan_r = if pan < 0.0 { 1.0 + pan } else { 1.0 };
         (ms_l * pan_l * gain, ms_r * pan_r * gain)
@@ -1884,52 +1935,113 @@ mod tests {
     }
 
     #[test]
-    fn utility_left_and_right_keep_one_channel() {
-        let mut left = with(&[effect(EffectKind::Utility, &[0.0, 1.0, 0.0, 2.0, 0.0])]);
-        let (l, r) = left.process(0.5, 0.5);
+    fn utility_left_right_and_swap_channel_modes() {
+        let mut left = with(&[effect(EffectKind::Utility, &[0.0, 2.0, 0.0, 2.0, 120.0])]);
+        let (l, r) = left.process(0.5, 0.2);
         assert!((l - 0.5).abs() < 1e-4 && r.abs() < 1e-4, "{l} {r}");
-        let mut right = with(&[effect(EffectKind::Utility, &[0.0, 1.0, 0.0, 3.0, 0.0])]);
-        let (l, r) = right.process(0.5, 0.5);
-        assert!(l.abs() < 1e-4 && (r - 0.5).abs() < 1e-4, "{l} {r}");
+
+        let mut right = with(&[effect(EffectKind::Utility, &[0.0, 2.0, 0.0, 3.0, 120.0])]);
+        let (l, r) = right.process(0.5, 0.2);
+        assert!(l.abs() < 1e-4 && (r - 0.2).abs() < 1e-4, "{l} {r}");
+
+        let mut swap = with(&[effect(EffectKind::Utility, &[0.0, 1.0, 0.0, 4.0, 120.0])]);
+        let (l, r) = swap.process(0.7, -0.3);
+        assert!((l - (-0.3)).abs() < 1e-4 && (r - 0.7).abs() < 1e-4, "{l} {r}");
     }
 
     #[test]
-    fn utility_mono_mode_and_bass_mono() {
-        let mut fx = with(&[effect(EffectKind::Utility, &[0.0, 1.0, 0.0, 1.0, 0.0])]);
-        let (l, r) = fx.process(1.0, 0.0);
-        assert!((l - 0.5).abs() < 1e-4);
-        assert!((r - 0.5).abs() < 1e-4);
+    fn utility_mono_mode_and_toggle() {
+        let mut fx_mode = with(&[effect(EffectKind::Utility, &[0.0, 1.0, 0.0, 1.0, 120.0])]);
+        let (l, r) = fx_mode.process(1.0, 0.0);
+        assert!((l - 0.5).abs() < 1e-4 && (r - 0.5).abs() < 1e-4);
 
-        let mut fx_bass = with(&[effect(EffectKind::Utility, &[0.0, 1.0, 0.0, 0.0, 200.0])]);
-        for _ in 0..1_000 {
-            fx_bass.process(1.0, -1.0);
-        }
-        let mut sum_diff = 0.0f32;
-        for frame in 0..SR as usize {
-            let x = sine(40.0, frame);
-            let (l, r) = fx_bass.process(x, -x);
-            sum_diff += (l - r).abs();
-        }
-        assert!(sum_diff / SR < 0.3);
+        let mut fx_toggle = with(&[effect(
+            EffectKind::Utility,
+            &[0.0, 2.0, 0.0, 0.0, 120.0, 1.0],
+        )]);
+        let (l, r) = fx_toggle.process(0.8, -0.2);
+        assert!((l - 0.3).abs() < 1e-4 && (r - 0.3).abs() < 1e-4, "{l} {r}");
+    }
+
+    #[test]
+    fn utility_bass_mono_crossover() {
+        let side_diff_at = |freq: f32| {
+            let mut fx = with(&[effect(
+                EffectKind::Utility,
+                &[0.0, 1.0, 0.0, 0.0, 200.0, 0.0, 1.0],
+            )]);
+            let mut diff = 0.0f32;
+            for frame in 0..SR as usize {
+                let x = sine(freq, frame);
+                let (l, r) = fx.process(x, -x);
+                if frame >= SR as usize / 2 {
+                    diff += (l - r).abs();
+                }
+            }
+            diff / (SR * 0.5)
+        };
+        assert!(side_diff_at(40.0) < 0.15, "low side should be mono");
+        assert!(side_diff_at(2_000.0) > 1.0, "high side should stay wide");
     }
 
     #[test]
     fn utility_width_scales_the_side_signal_and_mono_ignores_it() {
-        let mut wide = with(&[effect(EffectKind::Utility, &[0.0, 2.0, 0.0, 0.0, 0.0])]);
+        let mut unchanged = with(&[effect(EffectKind::Utility, &[0.0, 1.0, 0.0, 0.0, 120.0])]);
+        let (l, r) = unchanged.process(0.5, 0.1);
+        assert!((l - 0.5).abs() < 1e-4 && (r - 0.1).abs() < 1e-4, "{l} {r}");
+
+        let mut wide = with(&[effect(EffectKind::Utility, &[0.0, 2.0, 0.0, 0.0, 120.0])]);
         let (l, r) = wide.process(0.5, 0.1);
         assert!((l - 0.7).abs() < 1e-4, "{l}");
         assert!((r - (-0.1)).abs() < 1e-4, "{r}");
 
-        let mut narrow = with(&[effect(EffectKind::Utility, &[0.0, 0.0, 0.0, 0.0, 0.0])]);
+        let mut narrow = with(&[effect(EffectKind::Utility, &[0.0, 0.0, 0.0, 0.0, 120.0])]);
         let (l, r) = narrow.process(0.8, -0.2);
         assert!((l - r).abs() < 1e-6);
 
-        let mut mono = with(&[effect(EffectKind::Utility, &[0.0, 4.0, 0.0, 1.0, 120.0])]);
+        let mut mono = with(&[effect(
+            EffectKind::Utility,
+            &[0.0, 2.0, 0.0, 1.0, 120.0, 0.0, 1.0],
+        )]);
         for frame in 0..SR as usize {
             let x = sine(220.0, frame);
             let (l, r) = mono.process(x, -0.3 * x);
             assert!((l - r).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn utility_phase_invert_and_dc_offset_filter() {
+        let mut inv_l = with(&[effect(
+            EffectKind::Utility,
+            &[0.0, 1.0, 0.0, 0.0, 120.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        )]);
+        let (l, r) = inv_l.process(0.4, 0.4);
+        assert!((l - (-0.4)).abs() < 1e-5 && (r - 0.4).abs() < 1e-5);
+
+        let mut inv_r = with(&[effect(
+            EffectKind::Utility,
+            &[0.0, 1.0, 0.0, 0.0, 120.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        )]);
+        let (l, r) = inv_r.process(0.4, 0.4);
+        assert!((l - 0.4).abs() < 1e-5 && (r - (-0.4)).abs() < 1e-5);
+
+        let mut cancel = with(&[effect(
+            EffectKind::Utility,
+            &[0.0, 1.0, 0.0, 0.0, 120.0, 1.0, 0.0, 1.0, 0.0, 0.0],
+        )]);
+        let (l, r) = cancel.process(0.5, 0.5);
+        assert!(l.abs() < 1e-5 && r.abs() < 1e-5);
+
+        let mut dc = with(&[effect(
+            EffectKind::Utility,
+            &[0.0, 1.0, 0.0, 0.0, 120.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        )]);
+        let mut last = (1.0f32, 1.0f32);
+        for _ in 0..(SR as usize * 2) {
+            last = dc.process(0.5, -0.5);
+        }
+        assert!(last.0.abs() < 1e-3 && last.1.abs() < 1e-3, "{last:?}");
     }
 
     #[test]

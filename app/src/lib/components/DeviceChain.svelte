@@ -23,11 +23,13 @@
 	import ArpEditor from './ArpEditor.svelte';
 	import CompressorView from './CompressorView.svelte';
 	import Device from './Device.svelte';
+	import EffectVisual from './EffectVisual.svelte';
 	import EqEightView from './EqEightView.svelte';
 	import FilterView from './FilterView.svelte';
 	import Knob from './Knob.svelte';
 	import LimiterView from './LimiterView.svelte';
 	import SaturatorView from './SaturatorView.svelte';
+	import UtilityView from './UtilityView.svelte';
 	import VoiceEditor from './VoiceEditor.svelte';
 
 	const GAP = 6;
@@ -60,6 +62,7 @@
 	const effects = $derived(track.effects);
 	const addable = $derived(addableKinds(catalog, effects));
 	const slot = $derived(reorder?.active ? reorder.slot : browserSlot);
+	const accent = $derived(index === MASTER_TRACK ? 'var(--green)' : trackColor(track.colorIndex));
 
 	$effect(() => {
 		const ghost = effectDrag.ghost;
@@ -213,7 +216,14 @@
 	}
 </script>
 
-<div class="scroller" bind:this={scroller} role="list" aria-label="Devices on {track.name}" onpointerdown={onScrollerPointerDown}>
+<div
+	class="scroller"
+	style="--chain-accent: {accent}"
+	bind:this={scroller}
+	role="list"
+	aria-label="Devices on {track.name}"
+	onpointerdown={onScrollerPointerDown}
+>
 	<div class="row" bind:this={row} style="gap: {GAP}px">
 		{#if index !== MASTER_TRACK && track.kind === 'midi'}
 			<div class="slot" role="listitem">
@@ -221,6 +231,7 @@
 					name="Arp"
 					folded={folded.has(foldKey('arp'))}
 					enabled={track.arp.enabled}
+					{accent}
 					onfold={() => toggleFold(foldKey('arp'))}
 					ontoggle={() => session.setArp(index, { ...track.arp, enabled: !track.arp.enabled })}
 				>
@@ -236,6 +247,7 @@
 						name="Instrument"
 						folded={folded.has(foldKey('source'))}
 						enabled={track.instrumentEnabled}
+						{accent}
 						onfold={() => toggleFold(foldKey('source'))}
 						ontoggle={() => session.dispatch({ setInstrumentEnabled: { track: index, enabled: !track.instrumentEnabled } })}
 					>
@@ -258,6 +270,7 @@
 					folded={folded.has(key)}
 					enabled={effect.enabled}
 					effect
+					{accent}
 					selected={session.selectedEffectIndex === at}
 					dragging={reorder?.active === true && reorder.from === at}
 					onselect={() => (session.selectedEffectIndex = at)}
@@ -280,7 +293,10 @@
 						<FilterView {effect} {index} {at} />
 					{:else if effect.kind === 'saturator'}
 						<SaturatorView {effect} {index} {at} />
+					{:else if effect.kind === 'utility'}
+						<UtilityView {effect} {index} {at} />
 					{:else}
+						<EffectVisual {effect} {index} />
 						<div class="params">
 							{#each spec.params as param, p (param.name)}
 								{#if param.unit === 'choice'}
@@ -436,7 +452,7 @@
 	}
 
 	.segment[aria-pressed='true'] {
-		background: var(--green);
+		background: var(--chain-accent, var(--green));
 		color: var(--on-green);
 	}
 

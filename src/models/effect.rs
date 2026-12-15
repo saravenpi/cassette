@@ -195,22 +195,69 @@ const BIT_CRUSHER: [ParamSpec; 3] = [
     param("Mix", 0.0, 1.0, 1.0, ParamUnit::Percent, false),
 ];
 
-const UTILITY_MODES: &[&str] = &["Stereo", "Mono", "Left", "Right"];
+const UTILITY_MODES: &[&str] = &["Stereo", "Mono", "Left", "Right", "Swap"];
+const UTILITY_TOGGLE: &[&str] = &["Off", "On"];
+const UTILITY_PHASE: &[&str] = &["Normal", "Invert"];
 
-const UTILITY: [ParamSpec; 5] = [
+const UTILITY: [ParamSpec; 10] = [
     param("Gain", -36.0, 12.0, 0.0, ParamUnit::Decibels, false),
-    param("Width", 0.0, 4.0, 1.0, ParamUnit::Percent, false),
-    param("Pan", -1.0, 1.0, 0.0, ParamUnit::Percent, false),
+    param("Width", 0.0, 2.0, 1.0, ParamUnit::Percent, false),
+    param("Balance", -1.0, 1.0, 0.0, ParamUnit::Percent, false),
     ParamSpec {
         name: "Mode",
         min: 0.0,
-        max: 3.0,
+        max: 4.0,
         default: 0.0,
         unit: ParamUnit::Choice,
         log: false,
         choices: UTILITY_MODES,
     },
-    param("Bass mono", 0.0, 500.0, 0.0, ParamUnit::Hertz, true),
+    param("Bass freq", 50.0, 500.0, 120.0, ParamUnit::Hertz, true),
+    ParamSpec {
+        name: "Mono",
+        min: 0.0,
+        max: 1.0,
+        default: 0.0,
+        unit: ParamUnit::Choice,
+        log: false,
+        choices: UTILITY_TOGGLE,
+    },
+    ParamSpec {
+        name: "Bass mono",
+        min: 0.0,
+        max: 1.0,
+        default: 0.0,
+        unit: ParamUnit::Choice,
+        log: false,
+        choices: UTILITY_TOGGLE,
+    },
+    ParamSpec {
+        name: "Phase L",
+        min: 0.0,
+        max: 1.0,
+        default: 0.0,
+        unit: ParamUnit::Choice,
+        log: false,
+        choices: UTILITY_PHASE,
+    },
+    ParamSpec {
+        name: "Phase R",
+        min: 0.0,
+        max: 1.0,
+        default: 0.0,
+        unit: ParamUnit::Choice,
+        log: false,
+        choices: UTILITY_PHASE,
+    },
+    ParamSpec {
+        name: "DC",
+        min: 0.0,
+        max: 1.0,
+        default: 0.0,
+        unit: ParamUnit::Choice,
+        log: false,
+        choices: UTILITY_TOGGLE,
+    },
 ];
 
 const EQ_EIGHT_FILTER_TYPES: &[&str] = &[

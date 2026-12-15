@@ -18,6 +18,7 @@
 		effect?: boolean;
 		dragging?: boolean;
 		selected?: boolean;
+		accent?: string;
 		onselect?: () => void;
 		onfold: () => void;
 		ontoggle?: () => void;
@@ -35,6 +36,7 @@
 		effect = false,
 		dragging = false,
 		selected = false,
+		accent,
 		onselect,
 		onfold,
 		ontoggle,
@@ -81,6 +83,7 @@
 	class:bypassed={!enabled}
 	class:dragging
 	class:selected
+	style={accent ? `--device-accent: ${accent}` : undefined}
 	aria-label="{name} device"
 	data-effect-card={effect ? '' : undefined}
 	onpointerdown={() => onselect?.()}
@@ -143,7 +146,7 @@
 	}
 
 	.device.selected {
-		box-shadow: inset 0 0 0 1px var(--green);
+		box-shadow: inset 0 0 0 1px var(--device-accent, var(--green));
 	}
 
 	.device.dragging {
@@ -179,8 +182,8 @@
 	}
 
 	.activator[aria-pressed='true'] {
-		background: var(--green);
-		border-color: var(--green);
+		background: var(--device-accent, var(--green));
+		border-color: var(--device-accent, var(--green));
 	}
 
 	.activator:hover:not(:disabled) {
