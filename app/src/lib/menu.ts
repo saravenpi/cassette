@@ -157,12 +157,15 @@ export function blockMenu(
 	atBeats: number,
 	step: number,
 	free = false,
-	selected: TrackBlock[] = []
+	selected: TrackBlock[] = [],
+	playheadBeats?: number
 ): MenuEntry[] {
 	const at = { track, block: index };
 	const inGroup = selected.some((entry) => entry.track === track && entry.block === index);
 	const group = inGroup && selected.length > 1 ? selected : [at];
 	const cut = splitPoint(block, atBeats, step, free);
+	const playheadCut =
+		playheadBeats !== undefined ? splitPoint(block, playheadBeats, 0, true) : null;
 	const entries: MenuEntry[] = [
 		item(
 			'Split here',
@@ -171,7 +174,21 @@ export function blockMenu(
 				shortcut: 'B',
 				disabled: cut === null
 			}
-		),
+		)
+	];
+	if (playheadBeats !== undefined) {
+		entries.push(
+			item(
+				'Split at playhead',
+				() => void host.request({ splitBlock: { ...at, atBeats: playheadCut ?? playheadBeats } }),
+				{
+					shortcut: mod('E'),
+					disabled: playheadCut === null
+				}
+			)
+		);
+	}
+	entries.push(
 		item('Duplicate', () => void host.request({ duplicateBlock: at }), {
 			shortcut: mod('D')
 		}),
@@ -181,7 +198,7 @@ export function blockMenu(
 		item('Consolidate', () => void host.request({ consolidateBlocks: { blocks: group } }), {
 			shortcut: mod('J')
 		})
-	];
+	);
 	if (block.kind === 'midi') {
 		entries.push(
 			item('Open in piano roll', () => host.openRoll(track, index), {

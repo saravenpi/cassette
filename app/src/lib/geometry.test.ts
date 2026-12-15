@@ -11,9 +11,11 @@ import {
 	rowAt,
 	barsFor,
 	beatsToPx,
+	clampHeaderWidth,
 	clampRowHeight,
 	clampZoom,
 	clipWaveformPolygons,
+	effectiveBpm,
 	envelopePoints,
 	formatCountIn,
 	formatPosition,
@@ -21,6 +23,7 @@ import {
 	freeStart,
 	gridStep,
 	labelStep,
+	materialPerBeat,
 	position,
 	pruneHeights,
 	pxToBeats,
@@ -28,6 +31,7 @@ import {
 	snapBeats,
 	stretchLength,
 	trimSpan,
+	visibleBlockSlice,
 	waveWindow,
 	waveformPoints,
 	windowedWaveformPoints,
@@ -504,5 +508,42 @@ describe('clipWaveformPolygons', () => {
 			reverse: false
 		});
 		expect(hot.clips).toBe(true);
+	});
+});
+
+describe('warped audio timing and header width', () => {
+	test('effectiveBpm and materialPerBeat follow sourceBpm when warped', () => {
+		expect(effectiveBpm(120, 'off', 90)).toBe(120);
+		expect(effectiveBpm(120, 'beats', 90)).toBe(90);
+		expect(effectiveBpm(120, 'complex', 10)).toBe(120);
+		expect(materialPerBeat(120, 1, 'off', 90)).toBeCloseTo(0.5, 6);
+		expect(materialPerBeat(120, 1, 'beats', 60)).toBeCloseTo(1.0, 6);
+		expect(materialPerBeat(120, 2, 'beats', 60)).toBeCloseTo(2.0, 6);
+	});
+
+	test('clampHeaderWidth stays between min, max, and 45 percent of viewport', () => {
+		expect(clampHeaderWidth(80, 1280)).toBe(150);
+		expect(clampHeaderWidth(260, 1280)).toBe(260);
+		expect(clampHeaderWidth(600, 1280)).toBe(480);
+		expect(clampHeaderWidth(400, 600)).toBe(270);
+	});
+
+	test('high zoom unlocks 1/128 and 1/256 beat subdivisions and slices visible clip window', () => {
+		expect(ZOOM_MAX).toBe(4096);
+		expect(gridStep(2048)).toBe(1 / 128);
+		expect(gridStep(4096)).toBe(1 / 256);
+		expect(visibleBlockSlice(100, 500, 0, 1000, 0)).toEqual({
+			leftPx: 0,
+			widthPx: 500,
+			startRatio: 0,
+			endRatio: 1
+		});
+		expect(visibleBlockSlice(0, 10000, 2000, 1000, 0)).toEqual({
+			leftPx: 2000,
+			widthPx: 1000,
+			startRatio: 0.2,
+			endRatio: 0.3
+		});
+		expect(visibleBlockSlice(5000, 200, 0, 1000, 100)).toBeNull();
 	});
 });

@@ -19,9 +19,11 @@
 		width: number;
 		barWidth: number;
 		height?: number;
+		viewLeft?: number;
+		viewWidth?: number;
 	}
 
-	let { track, index, width, barWidth, height }: Props = $props();
+	let { track, index, width, barWidth, height, viewLeft = 0, viewWidth = 0 }: Props = $props();
 
 	const beatWidth = $derived(session.zoom);
 	const stepWidth = $derived(gridStep(session.zoom) * session.zoom);
@@ -95,6 +97,7 @@
 		const out: LaneItem[] = [];
 		track.blocks.forEach((block, position) => {
 			if (drag !== null && drag.kind === 'move' && home && drag.index === position) {
+				if (drag.targetTrack !== drag.track) return;
 				out.push({
 					key: `block-${position}`,
 					block: drag.view,
@@ -156,6 +159,8 @@
 			lengthBeats={item.lengthBeats}
 			dragging={item.dragging}
 			colorIndex={track.colorIndex}
+			{viewLeft}
+			{viewWidth}
 		/>
 	{/each}
 	{#if activeTake !== null}

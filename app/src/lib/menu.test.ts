@@ -97,6 +97,16 @@ describe('block menu', () => {
 		expect(fake.sent).toEqual([{ splitBlock: { track: 0, block: 3, atBeats: 9 } }]);
 	});
 
+	test('split at playhead is offered when playhead is supplied and respects block margins', () => {
+		const fake = host();
+		const outside = find(blockMenu(fake, 0, 1, block(), 9, 1, false, [], 2), 'Split at playhead');
+		expect(outside.disabled).toBe(true);
+		const inside = find(blockMenu(fake, 0, 1, block(), 9, 1, false, [], 9.5), 'Split at playhead');
+		expect(inside.disabled).toBe(false);
+		inside.run();
+		expect(fake.sent).toEqual([{ splitBlock: { track: 0, block: 1, atBeats: 9.5 } }]);
+	});
+
 	test('rename selects the block before it opens the prompt', async () => {
 		const fake = host();
 		find(blockMenu(fake, 0, 1, block(), 9, 1), 'Rename').run();

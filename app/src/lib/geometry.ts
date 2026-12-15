@@ -10,11 +10,11 @@ export const MAX_TRACKS = 128;
 /** Pixels per beat at rest, and the range the zoom keys move through. */
 export const ZOOM_DEFAULT = 32;
 export const ZOOM_MIN = 8;
-export const ZOOM_MAX = 1024;
+export const ZOOM_MAX = 4096;
 const ZOOM_STEP = 1.25;
 
 /** Grid steps the snap picks from, coarsest first, in beats. */
-const GRID_STEPS = [2, 1, 1 / 2, 1 / 4, 1 / 8, 1 / 16, 1 / 32, 1 / 64];
+const GRID_STEPS = [2, 1, 1 / 2, 1 / 4, 1 / 8, 1 / 16, 1 / 32, 1 / 64, 1 / 128, 1 / 256];
 /** Narrowest a grid step may be on screen before the snap picks a coarser one. */
 const MIN_GRID_PX = 12;
 /** Shortest block a resize can leave behind: one sixteenth note. */
@@ -36,6 +36,14 @@ export const MIN_ROW_HEIGHT = 32;
 export const MAX_ROW_HEIGHT = 300;
 export const RULER_HEIGHT = 56;
 export const HEADER_WIDTH = 200;
+export const MIN_HEADER_WIDTH = 150;
+export const MAX_HEADER_WIDTH = 480;
+
+/** Track header sidebar width held inside the allowed range for a viewport width. */
+export function clampHeaderWidth(width: number, viewportWidth: number): number {
+	const max = Math.max(MIN_HEADER_WIDTH, Math.min(MAX_HEADER_WIDTH, Math.floor(viewportWidth * 0.45)));
+	return Math.round(Math.min(max, Math.max(MIN_HEADER_WIDTH, width)));
+}
 
 /** Beats to pixels at a scale. */
 export function beatsToPx(beats: number, pxPerBeat: number): number {
@@ -89,6 +97,55 @@ export function stretchLength(length: number, rate: number, wanted: number): num
 	const material = length * rate;
 	const span = Math.min(Math.max(wanted, material / MAX_RATE), material / MIN_RATE);
 	return Math.min(Math.max(span, MIN_LENGTH_BEATS), MAX_LENGTH_BEATS);
+}
+
+/** The BPM that governs an audio block's material timing: its source BPM when warped, else song BPM. */
+export function effectiveBpm(bpm: number, warpMode?: string, sourceBpm?: number): number {
+	const warped =
+		warpMode !== undefined && warpMode !== 'off' && sourceBpm !== undefined && sourceBpm >= 20;
+	return warped ? sourceBpm : bpm;
+}
+
+/** Seconds of source material one beat of an audio block covers, matching Rust `material_per_beat`. */
+export function materialPerBeat(
+	bpm: number,
+	rate: number,
+	warpMode?: string,
+	sourceBpm?: number
+): number {
+	const activeBpm = effectiveBpm(bpm, warpMode, sourceBpm);
+	if (activeBpm <= 0 || rate <= 0) return 0;
+	return (60 / activeBpm) * rate;
+}
+
+/**
+ * The horizontal slice of a block that intersects the visible timeline viewport,
+ * in pixels relative to the block's left edge and as fractional shares of its duration.
+ */
+export function visibleBlockSlice(
+	blockLeft: number,
+	blockWidth: number,
+	viewLeft: number,
+	viewWidth: number,
+	overscan = 256
+): { leftPx: number; widthPx: number; startRatio: number; endRatio: number } | null {
+	if (blockWidth <= 0) return null;
+	if (viewWidth <= 0) {
+		return { leftPx: 0, widthPx: blockWidth, startRatio: 0, endRatio: 1 };
+	}
+	const minX = Math.max(0, viewLeft - overscan);
+	const maxX = viewLeft + viewWidth + overscan;
+	const sliceStart = Math.max(blockLeft, minX);
+	const sliceEnd = Math.min(blockLeft + blockWidth, maxX);
+	if (sliceEnd <= sliceStart) return null;
+	const leftPx = sliceStart - blockLeft;
+	const widthPx = sliceEnd - sliceStart;
+	return {
+		leftPx,
+		widthPx,
+		startRatio: leftPx / blockWidth,
+		endRatio: (leftPx + widthPx) / blockWidth
+	};
 }
 
 /**
@@ -276,7 +333,9 @@ export function windowedWaveformPoints(
 		return `${x0},${middle - amplitude} ${x1},${middle - amplitude} ${x1},${middle + amplitude} ${x0},${middle + amplitude}`;
 	}
 	const maxPoints =
-		pixelWidth !== undefined && pixelWidth > 0 ? Math.max(Math.ceil(pixelWidth * 2), 64) : 2048;
+		pixelWidth !== undefined && pixelWidth > 0
+			? Math.min(Math.max(Math.ceil(pixelWidth * 2), 64), 4096)
+			: 2048;
 	const rising: string[] = [];
 	const falling: string[] = [];
 	if (count <= maxPoints) {

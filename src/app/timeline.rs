@@ -53,20 +53,13 @@ impl App {
         else {
             return;
         };
-        if block >= self.song.tracks[source].blocks.len() {
+        if !self.can_place_block(source, block, target) {
             return;
         }
         let mut moved = self.song.tracks[source].blocks.remove(block);
         moved.set_start(start_beats);
         let name = moved.name.clone();
-        if target != source
-            && self.song.tracks[target].blocks.is_empty()
-            && self.song.tracks[target].kind != moved.kind
-        {
-            let old_kind = self.song.tracks[target].kind;
-            self.song.tracks[target].kind = moved.kind;
-            self.sync_default_track_name(target, old_kind);
-        }
+        self.adopt_track_kind(source, target, moved.kind);
         let index = self.song.tracks[target].insert_block(moved);
         self.cursor = Cursor {
             track: target,
@@ -77,6 +70,31 @@ impl App {
             self.push_mirror(target);
         }
         self.status = format!("{name} on track {}", target + 1);
+    }
+
+    fn can_place_block(&mut self, source: usize, block: usize, target: usize) -> bool {
+        let Some(entry) = self.song.tracks[source].blocks.get(block) else {
+            return false;
+        };
+        if target != source
+            && !self.song.tracks[target].blocks.is_empty()
+            && self.song.tracks[target].kind != entry.kind
+        {
+            self.status = "a block cannot land on a track of the other kind".into();
+            return false;
+        }
+        true
+    }
+
+    fn adopt_track_kind(&mut self, source: usize, target: usize, kind: TrackKind) {
+        if target != source
+            && self.song.tracks[target].blocks.is_empty()
+            && self.song.tracks[target].kind != kind
+        {
+            let old_kind = self.song.tracks[target].kind;
+            self.song.tracks[target].kind = kind;
+            self.sync_default_track_name(target, old_kind);
+        }
     }
 
     /// Drag a block's right edge.
@@ -1061,5 +1079,66 @@ mod tests {
         });
         let block = &app.song.tracks[0].blocks[0];
         assert_eq!((block.length_beats, block.rate), (6.0, 1.0));
+    }
+
+    #[test]
+    fn placing_onto_non_empty_track_of_other_kind_is_refused() {
+        let mut app = headless_app();
+        app.song.tracks[0].insert_block(Block::new("m", TrackKind::Midi, 0.0, 4.0, ""));
+        app.song.tracks[2].insert_block(Block::new("a", TrackKind::Audio, 0.0, 4.0, "/tmp/a.wav"));
+        app.handle(Event::PlaceBlock {
+            track: 0,
+            block: 0,
+            target_track: 2,
+            start_beats: 8.0,
+        });
+        assert_eq!(app.song.tracks[0].blocks.len(), 1);
+        assert_eq!(app.song.tracks[0].blocks[0].start_beats, 0.0);
+        assert_eq!(app.song.tracks[2].blocks.len(), 1);
+        assert_eq!(app.song.tracks[2].blocks[0].kind, TrackKind::Audio);
+    }
+
+    #[test]
+    fn splitting_warped_audio_preserves_warp_gain_transpose_and_fades() {
+        let mut app = headless_app();
+        let mut clip = Block::new("w", TrackKind::Audio, 0.0, 8.0, "/tmp/w.wav");
+        clip.warp_mode = WarpMode::Beats;
+        clip.source_bpm = 60.0;
+        clip.gain_db = -3.0;
+        clip.transpose_semitones = 2.0;
+        clip.fade_in_beats = 1.0;
+        clip.fade_out_beats = 1.5;
+        app.song.tracks[2].insert_block(clip);
+        app.handle(Event::SplitBlock {
+            track: 2,
+            block: 0,
+            at_beats: 3.0,
+        });
+        let lane = &app.song.tracks[2].blocks;
+        assert_eq!(lane.len(), 2);
+        assert!((lane[1].offset_seconds - 3.0).abs() < 1e-5);
+        assert_eq!(lane[1].warp_mode, WarpMode::Beats);
+        assert_eq!(lane[1].source_bpm, 60.0);
+        assert_eq!(lane[1].gain_db, -3.0);
+        assert_eq!(lane[1].transpose_semitones, 2.0);
+        assert_eq!((lane[0].fade_in_beats, lane[0].fade_out_beats), (1.0, 0.0));
+        assert_eq!((lane[1].fade_in_beats, lane[1].fade_out_beats), (0.0, 1.5));
+    }
+
+    #[test]
+    fn trimming_warped_audio_uses_source_bpm_and_clamps_to_start() {
+        let mut app = headless_app();
+        let mut clip = Block::new("w", TrackKind::Audio, 4.0, 8.0, "/tmp/w.wav");
+        clip.warp_mode = WarpMode::Complex;
+        clip.source_bpm = 60.0;
+        app.song.tracks[2].insert_block(clip);
+        app.handle(Event::TrimBlockStart {
+            track: 2,
+            block: 0,
+            start_beats: 6.0,
+        });
+        let trimmed = &app.song.tracks[2].blocks[0];
+        assert!((trimmed.offset_seconds - 2.0).abs() < 1e-5);
+        assert_eq!((trimmed.start_beats, trimmed.length_beats), (6.0, 6.0));
     }
 }

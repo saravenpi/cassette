@@ -23,6 +23,7 @@ import { DragController } from './drag.svelte';
 import {
 	DEFAULT_LENGTH_BEATS,
 	MAX_TRACKS,
+	MIN_LENGTH_BEATS,
 	ZOOM_DEFAULT,
 	clampZoom,
 	gridStep,
@@ -562,18 +563,35 @@ class Session {
 		});
 	}
 
-	/** Cut the block under the cursor in two at the playhead. */
+	/** Cut the selected block(s), or any block on the active track under the playhead. */
 	splitSelected(): void {
 		const snapshot = this.snapshot;
 		if (snapshot === null) return;
-		const { track, block } = snapshot.cursor;
-		const view = snapshot.tracks[track]?.blocks[block];
 		const at = snapshot.transportPositionBeats;
-		if (view === undefined || at <= view.startBeats || at >= view.startBeats + view.lengthBeats) {
-			this.report('move the playhead inside the selected block to split it');
+		const canCut = (start: number, length: number) =>
+			at - start >= MIN_LENGTH_BEATS && start + length - at >= MIN_LENGTH_BEATS;
+		const group = this.blockGroup.filter(({ view }) => canCut(view.startBeats, view.lengthBeats));
+		if (group.length > 0) {
+			this.dispatch('checkpoint');
+			for (let i = group.length - 1; i >= 0; i -= 1) {
+				const { track, block } = group[i];
+				this.dispatch({ splitBlock: { track, block, atBeats: at } });
+			}
 			return;
 		}
-		this.dispatch({ splitBlock: { track, block, atBeats: at } });
+		const { track, block } = snapshot.cursor;
+		const view = snapshot.tracks[track]?.blocks[block];
+		if (view !== undefined && canCut(view.startBeats, view.lengthBeats)) {
+			this.dispatch({ splitBlock: { track, block, atBeats: at } });
+			return;
+		}
+		const lane = snapshot.tracks[track]?.blocks ?? [];
+		const fallback = lane.findIndex((entry) => canCut(entry.startBeats, entry.lengthBeats));
+		if (fallback !== -1) {
+			this.dispatch({ splitBlock: { track, block: fallback, atBeats: at } });
+			return;
+		}
+		this.report('move the playhead inside a block to split it');
 	}
 
 	/**

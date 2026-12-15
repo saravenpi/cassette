@@ -2,13 +2,14 @@
  * The drags the timeline answers: moving a block along its lane or across
  * lanes, dragging its right edge to resize or, with Shift on an audio block, to
  * stretch it, and dragging its left edge to trim its start. The controller
- * owns the optimistic geometry the lane draws, sends at most one message per
- * frame, and follows the block when the engine re-sorts the lane under it.
+ * caches lane geometry at drag start to avoid per-move layout thrashing,
+ * previews locally at full frame rate, and commits once on release.
  */
 
 import {
 	MIN_LENGTH_BEATS,
 	gridStep,
+	materialPerBeat,
 	pxToBeats,
 	snapBeats,
 	stretchLength,
@@ -19,6 +20,13 @@ import type { BlockView, EngineEvent, UiState } from './wire';
 
 /** Which part of a block a drag moves. */
 export type DragKind = 'move' | 'resize' | 'trim' | 'stretch' | 'fade-in' | 'fade-out';
+
+/** Optional pointer origin and click-without-drag callback for move drags. */
+export interface MoveOptions {
+	clientX?: number;
+	clientY?: number;
+	onClick?: () => void;
+}
 
 /** A block being dragged, with the geometry drawn until the engine confirms. */
 export interface Drag {
@@ -58,10 +66,84 @@ interface DragContext {
 	send(event: EngineEvent): Promise<boolean>;
 }
 
+interface LaneRect {
+	track: number;
+	top: number;
+	bottom: number;
+	left: number;
+}
+
+interface LaneCache {
+	lanes: LaneRect[];
+	scroller: HTMLElement | null;
+	scrollLeft: number;
+	scrollTop: number;
+}
+
 /** How long a released drag may keep overriding the snapshot before it gives up. */
 const SETTLE_TIMEOUT_MS = 250;
 /** How close the engine has to land to count as having confirmed a drag. */
 const SETTLE_EPSILON = 0.01;
+/** Pointer travel in pixels before a block click turns into a move drag. */
+const DRAG_THRESHOLD_PX = 4;
+
+/** Capture every visible lane's viewport bounds once at drag start. */
+function captureLanes(): LaneCache | null {
+	if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+		return null;
+	}
+	const nodes = document.querySelectorAll('[data-lane-track]');
+	if (nodes.length === 0) return null;
+	const lanes: LaneRect[] = [];
+	for (const node of nodes) {
+		const raw = (node as HTMLElement).dataset?.laneTrack;
+		const track = Number(raw);
+		if (!Number.isInteger(track) || typeof node.getBoundingClientRect !== 'function') continue;
+		const rect = node.getBoundingClientRect();
+		lanes.push({ track, top: rect.top, bottom: rect.bottom, left: rect.left });
+	}
+	if (lanes.length === 0) return null;
+	const scrollerNode =
+		typeof document.querySelector === 'function'
+			? document.querySelector('.timeline .scroller')
+			: null;
+	const scroller =
+		typeof HTMLElement !== 'undefined' && scrollerNode instanceof HTMLElement
+			? scrollerNode
+			: null;
+	return {
+		lanes,
+		scroller,
+		scrollLeft: scroller?.scrollLeft ?? 0,
+		scrollTop: scroller?.scrollTop ?? 0
+	};
+}
+
+/** Resolve `(track, beats)` from cached lane bounds without touching layout. */
+function laneFromCache(
+	cache: LaneCache,
+	clientX: number,
+	clientY: number,
+	zoom: number,
+	pinTrack: number | null
+): { track: number; beats: number } | null {
+	const dx = cache.scroller !== null ? cache.scroller.scrollLeft - cache.scrollLeft : 0;
+	const dy = cache.scroller !== null ? cache.scroller.scrollTop - cache.scrollTop : 0;
+	const x = clientX + dx;
+	const y = clientY + dy;
+	if (pinTrack !== null) {
+		const pinned = cache.lanes.find((entry) => entry.track === pinTrack);
+		if (pinned !== undefined) {
+			return { track: pinned.track, beats: pxToBeats(x - pinned.left, zoom) };
+		}
+	}
+	for (const entry of cache.lanes) {
+		if (y >= entry.top && y < entry.bottom) {
+			return { track: entry.track, beats: pxToBeats(x - entry.left, zoom) };
+		}
+	}
+	return null;
+}
 
 /** The lane under a viewport point, with the raw beat under it. */
 export function laneUnder(
@@ -69,7 +151,10 @@ export function laneUnder(
 	clientY: number,
 	zoom: number
 ): { track: number; beats: number } | null {
-	const elements = typeof document !== 'undefined' && document.elementsFromPoint ? document.elementsFromPoint(clientX, clientY) : [];
+	const elements =
+		typeof document !== 'undefined' && document.elementsFromPoint
+			? document.elementsFromPoint(clientX, clientY)
+			: [];
 	for (const hit of elements) {
 		const lane =
 			typeof Element !== 'undefined' && hit instanceof Element
@@ -122,6 +207,11 @@ export class DragController {
 	state = $state<Drag | null>(null);
 
 	private context: DragContext;
+	private laneCache: LaneCache | null = null;
+	private originX: number | null = null;
+	private originY: number | null = null;
+	private moved = false;
+	private onClick: (() => void) | null = null;
 
 	constructor(context: DragContext) {
 		this.context = context;
@@ -132,8 +222,18 @@ export class DragController {
 	 * A selected block among several carries the whole selection, sent once as
 	 * a group move when the pointer comes up.
 	 */
-	beginMove(track: number, index: number, view: BlockView, grab: number): void {
+	beginMove(
+		track: number,
+		index: number,
+		view: BlockView,
+		grab: number,
+		options?: MoveOptions
+	): void {
 		this.begin('move', track, index, view, grab);
+		this.originX = options?.clientX ?? null;
+		this.originY = options?.clientY ?? null;
+		this.moved = this.originX === null || this.originY === null;
+		this.onClick = options?.onClick ?? null;
 		const members = selectedBlocks(this.context.snapshot()?.tracks ?? []);
 		const grabbed = members.some((member) => member.track === track && member.block === index);
 		if (this.state !== null && view.selected && grabbed && members.length > 1) {
@@ -149,7 +249,11 @@ export class DragController {
 		const drag = this.state;
 		if (drag === null || drag.group === null) return null;
 		const origin = this.context.snapshot()?.tracks[drag.track]?.blocks[drag.index];
-		if (origin === undefined || origin.name !== drag.name || origin.startBeats !== drag.view.startBeats) {
+		if (
+			origin === undefined ||
+			origin.name !== drag.name ||
+			origin.startBeats !== drag.view.startBeats
+		) {
 			return null;
 		}
 		return {
@@ -182,40 +286,44 @@ export class DragController {
 	/** Abort any active drag immediately without sending pending moves. */
 	cancel(): void {
 		this.state = null;
+		this.laneCache = null;
+		this.originX = null;
+		this.originY = null;
+		this.moved = false;
+		this.onClick = null;
 		window.removeEventListener('pointermove', this.onPointerMove);
 		window.removeEventListener('pointerup', this.onPointerUp);
 		window.removeEventListener('pointercancel', this.onPointerUp);
 	}
 
 	/**
-	 * Send the pending drag position, at most once per frame. A MIDI trim waits
-	 * for the release: the engine drops the notes a trim uncovers, so trimming
-	 * past a note and back would otherwise lose it.
+	 * Commit the completed drag once on release, preceded by a checkpoint when
+	 * the gesture mutates the song.
 	 */
 	async flush(): Promise<void> {
 		const drag = this.state;
-		if (drag === null || !drag.dirty) return;
-		if (drag.kind === 'move' && !drag.released) return;
-		if (drag.kind === 'trim' && drag.view.kind === 'midi' && !drag.released) return;
+		if (drag === null || !drag.dirty || !drag.released) return;
 		if (drag.invalidTarget) {
 			drag.targetTrack = drag.track;
 		}
 		drag.dirty = false;
-		await this.context.send(request(drag));
+		const event = request(drag);
+		if (typeof event !== 'object' || !('selectBlock' in event)) {
+			await this.context.send('checkpoint');
+		}
+		await this.context.send(event);
 	}
 
-	/** Follow the block across frames, and drop the drag once the engine agrees. */
+	/** Drop the drag override once the engine snapshot confirms the committed edit. */
 	settle(): void {
 		const drag = this.state;
-		if (drag === null) return;
+		if (drag === null || !drag.released || drag.dirty) return;
 		if (drag.group !== null) {
-			if (!drag.released || drag.dirty) return;
 			const late = performance.now() - drag.releasedAt > SETTLE_TIMEOUT_MS;
 			if (late || this.groupPreview() === null) this.state = null;
 			return;
 		}
 		this.locate(drag);
-		if (!drag.released || drag.dirty) return;
 		const current = this.context.snapshot()?.tracks[drag.targetTrack]?.blocks[drag.index];
 		const confirmed =
 			current !== undefined &&
@@ -228,7 +336,11 @@ export class DragController {
 	}
 
 	private begin(kind: DragKind, track: number, index: number, view: BlockView, grab: number): void {
-		void this.context.send('checkpoint');
+		this.laneCache = captureLanes();
+		this.originX = null;
+		this.originY = null;
+		this.moved = true;
+		this.onClick = null;
 		this.state = {
 			kind,
 			view: { ...view, selected: true },
@@ -254,6 +366,25 @@ export class DragController {
 		window.addEventListener('pointercancel', this.onPointerUp);
 	}
 
+	private resolveLane(
+		clientX: number,
+		clientY: number,
+		drag: Drag
+	): { track: number; beats: number } | null {
+		const zoom = this.context.zoom();
+		if (this.laneCache !== null) {
+			const pin = drag.kind === 'move' ? null : drag.track;
+			return laneFromCache(this.laneCache, clientX, clientY, zoom, pin);
+		}
+		const lane = laneUnder(clientX, clientY, zoom);
+		if (lane !== null || drag.kind === 'move' || typeof document === 'undefined') return lane;
+		const el = document.querySelector?.(`[data-lane-track="${drag.track}"]`);
+		if (el && typeof el.getBoundingClientRect === 'function') {
+			return { track: drag.track, beats: pxToBeats(clientX - el.getBoundingClientRect().left, zoom) };
+		}
+		return null;
+	}
+
 	private onPointerMove = (event: PointerEvent): void => {
 		const drag = this.state;
 		if (drag === null) return;
@@ -261,84 +392,121 @@ export class DragController {
 			this.release();
 			return;
 		}
-		let lane = laneUnder(event.clientX, event.clientY, this.context.zoom());
-		if (lane === null && drag.kind !== 'move' && typeof document !== 'undefined') {
-			const el = document.querySelector(`[data-lane-track="${drag.track}"]`);
-			if (el && typeof el.getBoundingClientRect === 'function') {
-				lane = {
-					track: drag.track,
-					beats: pxToBeats(event.clientX - el.getBoundingClientRect().left, this.context.zoom())
-				};
-			}
+		if (!this.moved && this.originX !== null && this.originY !== null) {
+			const dx = event.clientX - this.originX;
+			const dy = event.clientY - this.originY;
+			if (dx * dx + dy * dy < DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX) return;
+			this.moved = true;
 		}
+		const lane = this.resolveLane(event.clientX, event.clientY, drag);
 		if (lane === null) return;
+		if (this.applyMove(drag, lane, event.altKey)) {
+			drag.dirty = true;
+		}
+	};
+
+	private applyMove(
+		drag: Drag,
+		lane: { track: number; beats: number },
+		free: boolean
+	): boolean {
+		const step = gridStep(this.context.zoom());
 		if (drag.kind === 'move' && drag.group !== null) {
-			const wanted = snapBeats(lane.beats - drag.grab, gridStep(this.context.zoom()), event.altKey);
-			const tracks = this.context.snapshot()?.tracks ?? [];
-			const move = groupMove(drag.group, tracks, drag.view.startBeats, wanted, lane.track - drag.track);
-			const deltaTracks = move.invalid ? drag.deltaTracks : move.deltaTracks;
-			const startBeats = drag.view.startBeats + move.deltaBeats;
-			if (
-				startBeats === drag.startBeats &&
-				deltaTracks === drag.deltaTracks &&
-				move.invalid === drag.invalidTarget
-			) {
-				return;
-			}
-			drag.invalidTarget = move.invalid;
-			drag.startBeats = startBeats;
-			drag.deltaTracks = deltaTracks;
-			drag.targetTrack = drag.track + deltaTracks;
-		} else if (drag.kind === 'move') {
-			const startBeats = snapBeats(lane.beats - drag.grab, gridStep(this.context.zoom()), event.altKey);
-			const targetTrack = this.context.snapshot()?.tracks[lane.track];
-			const canDrop =
-				targetTrack !== undefined &&
-				(drag.view.kind === targetTrack.kind || targetTrack.blocks.length === 0);
-			const wasInvalid = drag.invalidTarget;
-			const prevTargetTrack = drag.targetTrack;
-			if (!canDrop) {
-				drag.invalidTarget = true;
-			} else {
-				drag.invalidTarget = false;
-				drag.targetTrack = lane.track;
-			}
-			if (startBeats === drag.startBeats && (drag.invalidTarget ? wasInvalid : lane.track === prevTargetTrack)) return;
-			drag.startBeats = startBeats;
-		} else if (drag.kind === 'trim') {
+			return this.applyGroupMove(drag, lane, step, free);
+		}
+		if (drag.kind === 'move') {
+			return this.applySingleMove(drag, lane, step, free);
+		}
+		if (drag.kind === 'trim') {
 			const span = trimSpan(
-				snapBeats(lane.beats, gridStep(this.context.zoom()), event.altKey),
+				snapBeats(lane.beats, step, free),
 				drag.startBeats + drag.lengthBeats,
 				drag.floorBeats
 			);
-			if (span.startBeats === drag.startBeats) return;
+			if (span.startBeats === drag.startBeats) return false;
 			drag.startBeats = span.startBeats;
 			drag.lengthBeats = span.lengthBeats;
-		} else if (drag.kind === 'fade-in') {
-			const maxIn = Math.max(0, drag.lengthBeats - drag.fadeOutBeats);
-			const raw = Math.max(0, Math.min(maxIn, lane.beats - drag.startBeats));
-			const step = Math.min(0.25, gridStep(this.context.zoom()));
-			const next = event.altKey ? raw : Math.max(0, Math.min(maxIn, Math.round(raw / step) * step));
-			if (Math.abs(next - drag.fadeInBeats) < 1e-4) return;
-			drag.fadeInBeats = next;
-		} else if (drag.kind === 'fade-out') {
-			const maxOut = Math.max(0, drag.lengthBeats - drag.fadeInBeats);
-			const endBeats = drag.startBeats + drag.lengthBeats;
-			const raw = Math.max(0, Math.min(maxOut, endBeats - lane.beats));
-			const step = Math.min(0.25, gridStep(this.context.zoom()));
-			const next = event.altKey ? raw : Math.max(0, Math.min(maxOut, Math.round(raw / step) * step));
-			if (Math.abs(next - drag.fadeOutBeats) < 1e-4) return;
-			drag.fadeOutBeats = next;
-		} else {
-			const end = snapBeats(lane.beats, gridStep(this.context.zoom()), event.altKey);
-			const wanted = Math.max(MIN_LENGTH_BEATS, end - drag.startBeats);
-			const lengthBeats =
-				drag.kind === 'stretch' ? stretchLength(drag.view.lengthBeats, drag.view.rate, wanted) : wanted;
-			if (lengthBeats === drag.lengthBeats) return;
-			drag.lengthBeats = lengthBeats;
+			return true;
 		}
-		drag.dirty = true;
-	};
+		if (drag.kind === 'fade-in' || drag.kind === 'fade-out') {
+			return this.applyFade(drag, lane.beats, step, free);
+		}
+		const end = snapBeats(lane.beats, step, free);
+		const wanted = Math.max(MIN_LENGTH_BEATS, end - drag.startBeats);
+		const lengthBeats =
+			drag.kind === 'stretch' ? stretchLength(drag.view.lengthBeats, drag.view.rate, wanted) : wanted;
+		if (lengthBeats === drag.lengthBeats) return false;
+		drag.lengthBeats = lengthBeats;
+		return true;
+	}
+
+	private applyGroupMove(
+		drag: Drag,
+		lane: { track: number; beats: number },
+		step: number,
+		free: boolean
+	): boolean {
+		const wanted = snapBeats(lane.beats - drag.grab, step, free);
+		const tracks = this.context.snapshot()?.tracks ?? [];
+		const move = groupMove(drag.group!, tracks, drag.view.startBeats, wanted, lane.track - drag.track);
+		const deltaTracks = move.invalid ? drag.deltaTracks : move.deltaTracks;
+		const startBeats = drag.view.startBeats + move.deltaBeats;
+		if (
+			startBeats === drag.startBeats &&
+			deltaTracks === drag.deltaTracks &&
+			move.invalid === drag.invalidTarget
+		) {
+			return false;
+		}
+		drag.invalidTarget = move.invalid;
+		drag.startBeats = startBeats;
+		drag.deltaTracks = deltaTracks;
+		drag.targetTrack = drag.track + deltaTracks;
+		return true;
+	}
+
+	private applySingleMove(
+		drag: Drag,
+		lane: { track: number; beats: number },
+		step: number,
+		free: boolean
+	): boolean {
+		const startBeats = snapBeats(lane.beats - drag.grab, step, free);
+		const targetTrack = this.context.snapshot()?.tracks[lane.track];
+		const canDrop =
+			targetTrack !== undefined &&
+			(drag.view.kind === targetTrack.kind || targetTrack.blocks.length === 0);
+		const wasInvalid = drag.invalidTarget;
+		const prevTargetTrack = drag.targetTrack;
+		drag.invalidTarget = !canDrop;
+		if (canDrop) drag.targetTrack = lane.track;
+		if (
+			startBeats === drag.startBeats &&
+			(drag.invalidTarget ? wasInvalid : lane.track === prevTargetTrack)
+		) {
+			return false;
+		}
+		drag.startBeats = startBeats;
+		return true;
+	}
+
+	private applyFade(drag: Drag, beats: number, step: number, free: boolean): boolean {
+		const fadeStep = Math.min(0.25, step);
+		if (drag.kind === 'fade-in') {
+			const maxIn = Math.max(0, drag.lengthBeats - drag.fadeOutBeats);
+			const raw = Math.max(0, Math.min(maxIn, beats - drag.startBeats));
+			const next = free ? raw : Math.max(0, Math.min(maxIn, Math.round(raw / fadeStep) * fadeStep));
+			if (Math.abs(next - drag.fadeInBeats) < 1e-4) return false;
+			drag.fadeInBeats = next;
+			return true;
+		}
+		const maxOut = Math.max(0, drag.lengthBeats - drag.fadeInBeats);
+		const raw = Math.max(0, Math.min(maxOut, drag.startBeats + drag.lengthBeats - beats));
+		const next = free ? raw : Math.max(0, Math.min(maxOut, Math.round(raw / fadeStep) * fadeStep));
+		if (Math.abs(next - drag.fadeOutBeats) < 1e-4) return false;
+		drag.fadeOutBeats = next;
+		return true;
+	}
 
 	/**
 	 * The earliest beat a trim may pull a block's start back to: the top of the
@@ -346,8 +514,10 @@ export class DragController {
 	 */
 	private floor(view: BlockView): number {
 		const bpm = this.context.snapshot()?.bpm ?? 0;
-		if (view.kind !== 'audio' || bpm <= 0 || view.rate <= 0) return 0;
-		return Math.max(0, view.startBeats - (view.offsetSeconds * bpm) / 60 / view.rate);
+		if (view.kind !== 'audio') return 0;
+		const perBeat = materialPerBeat(bpm, view.rate, view.warpMode, view.sourceBpm);
+		if (perBeat <= 0) return 0;
+		return Math.max(0, view.startBeats - view.offsetSeconds / perBeat);
 	}
 
 	private onPointerUp = (): void => {
@@ -361,7 +531,24 @@ export class DragController {
 	 */
 	private release(): void {
 		const drag = this.state;
+		this.laneCache = null;
+		this.originX = null;
+		this.originY = null;
+		window.removeEventListener('pointermove', this.onPointerMove);
+		window.removeEventListener('pointerup', this.onPointerUp);
+		window.removeEventListener('pointercancel', this.onPointerUp);
 		if (drag === null) return;
+		const clickAction = this.onClick;
+		this.onClick = null;
+		if (drag.kind === 'move' && !drag.dirty && !this.moved && clickAction !== null) {
+			this.state = null;
+			clickAction();
+			return;
+		}
+		if (drag.group === null && !drag.dirty) {
+			this.state = null;
+			return;
+		}
 		if (drag.invalidTarget && drag.group === null) {
 			drag.targetTrack = drag.track;
 		}
@@ -371,9 +558,6 @@ export class DragController {
 		}
 		drag.released = true;
 		drag.releasedAt = performance.now();
-		window.removeEventListener('pointermove', this.onPointerMove);
-		window.removeEventListener('pointerup', this.onPointerUp);
-		window.removeEventListener('pointercancel', this.onPointerUp);
 	}
 
 	/**
