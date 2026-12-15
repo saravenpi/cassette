@@ -7,17 +7,21 @@
 	 */
 
 	import { onDestroy } from 'svelte';
+	import Icon, { addCollection } from '@iconify/svelte';
+	import pixelarticons from '@iconify-json/pixelarticons/icons.json';
 
 	import EffectsPane from './EffectsPane.svelte';
 	import FileBrowser from './FileBrowser.svelte';
 	import InstrumentsPane from './InstrumentsPane.svelte';
 
+	addCollection(pixelarticons);
+
 	type Tab = 'files' | 'instruments' | 'effects';
 
-	const TABS: { id: Tab; label: string }[] = [
-		{ id: 'files', label: 'Browser' },
-		{ id: 'instruments', label: 'Instruments' },
-		{ id: 'effects', label: 'Effects' }
+	const TABS: { id: Tab; label: string; icon: string }[] = [
+		{ id: 'files', label: 'Browser', icon: 'pixelarticons:folder-sharp' },
+		{ id: 'instruments', label: 'Instruments', icon: 'pixelarticons:keyboard-music-sharp' },
+		{ id: 'effects', label: 'Effects', icon: 'pixelarticons:sliders' }
 	];
 
 	const MIN_WIDTH = 180;
@@ -150,11 +154,13 @@
 					class="tab"
 					role="tab"
 					id="tab-{entry.id}"
+					title={entry.label}
 					aria-selected={tab === entry.id}
 					aria-controls="pane-{entry.id}"
 					onclick={() => selectTab(entry.id)}
 				>
-					{entry.label}
+					<Icon icon={entry.icon} width="13" height="13" class="tab-icon" />
+					<span class="tab-label">{entry.label}</span>
 				</button>
 			{/each}
 			<button
@@ -186,11 +192,13 @@
 					class="rail-tab"
 					role="tab"
 					id="tab-{entry.id}"
+					title={entry.label}
 					aria-selected={tab === entry.id}
 					aria-controls="pane-{entry.id}"
 					onclick={() => selectTab(entry.id)}
 				>
-					{entry.label}
+					<Icon icon={entry.icon} width="13" height="13" />
+					<span>{entry.label}</span>
 				</button>
 			{/each}
 		</div>
@@ -270,6 +278,9 @@
 	}
 
 	.tab {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
 		height: 100%;
 		padding: 0 6px;
 		font-size: 11px;
@@ -278,6 +289,15 @@
 		color: var(--text-subtle);
 		background: transparent;
 		box-shadow: inset 0 -2px 0 transparent;
+		min-width: 0;
+		overflow: hidden;
+	}
+
+	.tab :global(.tab-icon) {
+		flex: none;
+	}
+
+	.tab-label {
 		min-width: 0;
 		overflow: hidden;
 		text-overflow: ellipsis;
@@ -324,6 +344,9 @@
 	}
 
 	.rail-tab {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
 		writing-mode: vertical-rl;
 		text-orientation: mixed;
 		padding: 8px 4px;
