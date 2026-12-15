@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import { specFor } from '$lib/chain';
+	import { trackColor } from '$lib/palette';
 	import { session } from '$lib/session.svelte';
 	import { MASTER_TRACK, type EffectView } from '$lib/wire';
 	import Knob from './Knob.svelte';
@@ -19,6 +20,11 @@
 
 	const catalog = $derived(session.snapshot?.effectCatalog ?? []);
 	const spec = $derived(specFor(catalog, effect.kind));
+	const accent = $derived(
+		index === MASTER_TRACK
+			? 'var(--green)'
+			: trackColor(session.snapshot?.tracks[index]?.colorIndex ?? 0)
+	);
 	const gainDb = $derived(effect.params[0] ?? 0);
 	const ceilingDb = $derived(effect.params[1] ?? -0.3);
 	const releaseMs = $derived(effect.params[2] ?? 100);
@@ -89,10 +95,13 @@
 	}
 </script>
 
-<div class="limiter-view">
+<div class="limiter-view" style="--fx-accent: {accent}">
 	<div class="meter-row">
 		<div class="graph-box">
 			<svg viewBox="0 0 {W} {H}" class="gr-svg" aria-label="Limiter gain reduction history">
+				{#each [0.33, 0.66] as frac (frac)}
+					<line x1="0" y1={frac * H} x2={W} y2={frac * H} class="grid-line" />
+				{/each}
 				<line x1="0" y1={ceilingY} x2={W} y2={ceilingY} class="ceil-line" />
 				<path d={grPath} class="gr-fill" />
 				<path d={grLine} class="gr-stroke" />
@@ -140,7 +149,7 @@
 
 	.graph-box {
 		flex: 1;
-		background: var(--surface-recessed);
+		background: #090909;
 		border: 1px solid var(--border-subtle);
 		overflow: hidden;
 	}
@@ -151,11 +160,17 @@
 		display: block;
 	}
 
+	.grid-line {
+		stroke: var(--grid-minor);
+		stroke-width: 0.75;
+		stroke-dasharray: 2 2;
+	}
+
 	.ceil-line {
-		stroke: var(--green);
+		stroke: var(--fx-accent);
 		stroke-width: 1;
 		stroke-dasharray: 3 2;
-		opacity: 0.7;
+		opacity: 0.8;
 	}
 
 	.gr-fill {
@@ -171,19 +186,17 @@
 
 	.svg-label {
 		font-size: 8px;
-		font-family: var(--font-mono);
-		fill: var(--ink-dim);
+		fill: var(--dim);
 	}
 
 	.gr-readout {
 		font-size: 9px;
-		font-family: var(--font-mono);
 		fill: var(--amber);
 	}
 
 	.gr-strip {
 		width: 8px;
-		background: var(--surface-recessed);
+		background: #090909;
 		border: 1px solid var(--border-subtle);
 		position: relative;
 		overflow: hidden;

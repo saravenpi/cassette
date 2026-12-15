@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { specFor } from '$lib/chain';
+	import { trackColor } from '$lib/palette';
 	import { session } from '$lib/session.svelte';
-	import type { EffectView } from '$lib/wire';
+	import { MASTER_TRACK, type EffectView } from '$lib/wire';
 	import Knob from './Knob.svelte';
 
 	interface Props {
@@ -18,6 +19,11 @@
 
 	const catalog = $derived(session.snapshot?.effectCatalog ?? []);
 	const spec = $derived(specFor(catalog, effect.kind));
+	const accent = $derived(
+		index === MASTER_TRACK
+			? 'var(--green)'
+			: trackColor(session.snapshot?.tracks[index]?.colorIndex ?? 0)
+	);
 	const driveDb = $derived(effect.params[0] ?? 6);
 	const mix = $derived(effect.params[2] ?? 1);
 	const model = $derived(Math.round(effect.params[3] ?? 0));
@@ -55,7 +61,7 @@
 	}
 </script>
 
-<div class="saturator-view">
+<div class="saturator-view" style="--fx-accent: {accent}">
 	<div class="top-row">
 		<div class="graph-box">
 			<svg viewBox="0 0 {W} {H}" class="shaper-svg" aria-label="Saturator transfer curve">
@@ -118,7 +124,7 @@
 
 	.graph-box {
 		flex: 1;
-		background: var(--surface-recessed);
+		background: #090909;
 		border: 1px solid var(--border-subtle);
 		overflow: hidden;
 	}
@@ -130,26 +136,26 @@
 	}
 
 	.axis {
-		stroke: var(--border-subtle);
+		stroke: var(--grid-minor);
 		stroke-width: 0.75;
+		stroke-dasharray: 2 2;
 	}
 
 	.unity {
-		stroke: var(--border);
+		stroke: var(--grid-major);
 		stroke-width: 0.75;
 		stroke-dasharray: 2 2;
 	}
 
 	.curve {
 		fill: none;
-		stroke: var(--amber);
+		stroke: var(--fx-accent);
 		stroke-width: 1.75;
 	}
 
 	.tag {
 		font-size: 8px;
-		font-family: var(--font-mono);
-		fill: var(--ink-dim);
+		fill: var(--dim);
 	}
 
 	.model-col {
@@ -160,19 +166,25 @@
 	}
 
 	.model-btn {
-		padding: 2px 6px;
+		height: 20px;
+		padding: 0 6px;
 		font-size: 9px;
-		font-family: var(--font-mono);
-		color: var(--ink-dim);
-		background: var(--surface-recessed);
+		color: var(--dim);
+		background: #090909;
 		border: 1px solid var(--border-subtle);
 		cursor: pointer;
 	}
 
+	.model-btn:hover:not(:disabled) {
+		filter: none;
+		color: var(--text);
+		border-color: var(--border);
+	}
+
 	.model-btn[aria-pressed='true'] {
-		color: var(--surface-recessed);
-		background: var(--amber);
-		border-color: var(--amber);
+		color: var(--on-green);
+		background: var(--fx-accent);
+		border-color: var(--fx-accent);
 	}
 
 	.knobs {

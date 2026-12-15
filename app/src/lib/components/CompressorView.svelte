@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import { specFor } from '$lib/chain';
+	import { trackColor } from '$lib/palette';
 	import { session } from '$lib/session.svelte';
 	import { MASTER_TRACK, type EffectView } from '$lib/wire';
 	import Knob from './Knob.svelte';
@@ -30,6 +31,11 @@
 	const catalog = $derived(session.snapshot?.effectCatalog ?? []);
 	const spec = $derived(specFor(catalog, effect.kind));
 	const tracks = $derived(session.snapshot?.tracks ?? []);
+	const accent = $derived(
+		index === MASTER_TRACK
+			? 'var(--green)'
+			: trackColor(session.snapshot?.tracks[index]?.colorIndex ?? 0)
+	);
 
 	const threshold = $derived(effect.params[0] ?? -18);
 	const ratio = $derived(Math.max(1, effect.params[1] ?? 4));
@@ -197,7 +203,7 @@
 	}
 </script>
 
-<div class="compressor-view" role="region" aria-label="Compressor live visualizer">
+<div class="compressor-view" style="--fx-accent: {accent}" role="region" aria-label="Compressor live visualizer">
 	<div class="vis-container">
 		<div class="vis-toolbar">
 			<button
@@ -360,8 +366,8 @@
 	}
 
 	.mode-btn.active {
-		background: var(--green);
-		border-color: var(--green);
+		background: var(--fx-accent);
+		border-color: var(--fx-accent);
 		color: var(--on-green);
 	}
 
@@ -411,8 +417,8 @@
 
 	.grid-line {
 		stroke: var(--grid-minor);
-		stroke-width: 1;
-		shape-rendering: crispEdges;
+		stroke-width: 0.75;
+		stroke-dasharray: 2 2;
 	}
 
 	.unity-line {
@@ -430,13 +436,13 @@
 
 	.transfer-curve {
 		fill: none;
-		stroke: var(--green);
+		stroke: var(--fx-accent);
 		stroke-width: 1.75;
 	}
 
 	.signal-ball {
 		fill: var(--text);
-		stroke: var(--green);
+		stroke: var(--fx-accent);
 		stroke-width: 1.5;
 	}
 

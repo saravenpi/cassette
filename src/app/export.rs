@@ -1200,4 +1200,114 @@ mod tests {
             "expected at least {expected_min_seconds}s, got {actual_seconds}s"
         );
     }
+
+    fn read_stereo_wav_pcm16(path: &Path) -> Vec<(f32, f32)> {
+        let bytes = std::fs::read(path).expect("read exported wav");
+        assert!(bytes.len() > 44);
+        bytes[44..]
+            .chunks_exact(4)
+            .map(|c| {
+                let l = i16::from_le_bytes([c[0], c[1]]) as f32 / 32767.0;
+                let r = i16::from_le_bytes([c[2], c[3]]) as f32 / 32767.0;
+                (l, r)
+            })
+            .collect()
+    }
+
+    fn render_realtime_stereo(app: &App, frames: usize) -> Vec<(f32, f32)> {
+        let mut core = RenderCore::new(&app.song, EXPORT_SAMPLE_RATE);
+        for track in 0..app.song.tracks.len() {
+            core.set_blocks(track, app.mirror(track));
+            core.set_notes(track, app.mirror_notes(track));
+        }
+        core.apply(RtCommand::SetLooping { looping: false });
+        core.apply(RtCommand::Seek { beats: 0.0 });
+        core.apply(RtCommand::Play);
+        let mut out = vec![0.0f32; frames * 2];
+        core.process(&mut out);
+        out.chunks_exact(2).map(|f| (f[0], f[1])).collect()
+    }
+
+    fn side_rms(stereo: &[(f32, f32)]) -> f32 {
+        let sum: f32 = stereo.iter().map(|(l, r)| {
+            let s = (l - r) * 0.5;
+            s * s
+        }).sum();
+        (sum / stereo.len().max(1) as f32).sqrt()
+    }
+
+    fn app_with_stereo_utility(params: &[f32]) -> App {
+        use crate::events::Event;
+        use crate::models::{EffectKind, song::MASTER_TRACK};
+
+        let mut app = headless_app();
+        app.song.set_bpm(240.0);
+        for (track, pitch, pan) in [(0, 60, -0.7), (1, 67, 0.7)] {
+            app.submit(Event::CreateBlock { track, start_beats: 0.0, length_beats: 1.0 });
+            app.submit(Event::AddNote {
+                track, block: 0, pitch, start_beats: 0.0, length_beats: 1.0, velocity: 100,
+            });
+            app.song.tracks[track].pan = pan;
+        }
+        app.submit(Event::AddEffect { track: MASTER_TRACK, kind: EffectKind::Utility, index: None });
+        for (param, &value) in params.iter().enumerate() {
+            app.submit(Event::SetEffectParam { track: MASTER_TRACK, index: 0, param, value });
+        }
+        app
+    }
+
+    fn stereo_utility_export(dir: &TempDir, name: &str, params: &[f32]) -> Vec<(f32, f32)> {
+        let mut app = app_with_stereo_utility(params);
+        app.export_audio(dir.arg(name));
+        let exported = read_stereo_wav_pcm16(&dir.file(name));
+        let live = render_realtime_stereo(&app, exported.len());
+        let err = exported
+            .iter()
+            .zip(&live)
+            .map(|((el, er), (ll, lr))| (el - ll).abs().max((er - lr).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(err < 0.001, "{name}: live vs export diff {err}");
+        exported
+    }
+
+    #[test]
+    fn utility_stereo_mono_and_width_match_export() {
+        let dir = TempDir::new();
+        let stereo = stereo_utility_export(&dir, "stereo.wav", &[0.0, 1.0, 0.0, 0.0, 120.0, 0.0]);
+        let mono = stereo_utility_export(&dir, "mono.wav", &[0.0, 1.0, 0.0, 0.0, 120.0, 1.0]);
+        let width0 = stereo_utility_export(&dir, "w0.wav", &[0.0, 0.0, 0.0, 0.0, 120.0, 0.0]);
+        let width200 = stereo_utility_export(&dir, "w200.wav", &[0.0, 2.0, 0.0, 0.0, 120.0, 0.0]);
+
+        let side_100 = side_rms(&stereo);
+        assert!(side_100 > 0.01 && side_rms(&width200) > side_100 * 1.5);
+        assert!(mono.iter().map(|(l, r)| (l - r).abs()).fold(0.0f32, f32::max) < 0.001);
+        assert!(width0.iter().map(|(l, r)| (l - r).abs()).fold(0.0f32, f32::max) < 0.001);
+    }
+
+    #[test]
+    fn utility_swap_left_and_phase_match_export() {
+        let dir = TempDir::new();
+        let stereo = stereo_utility_export(&dir, "s.wav", &[0.0, 1.0, 0.0, 0.0, 120.0, 0.0]);
+        let swapped = stereo_utility_export(&dir, "sw.wav", &[0.0, 1.0, 0.0, 4.0, 120.0, 0.0]);
+        let left_only = stereo_utility_export(&dir, "l.wav", &[0.0, 1.0, 0.0, 2.0, 120.0, 0.0]);
+        let phase_l = stereo_utility_export(
+            &dir,
+            "pl.wav",
+            &[0.0, 1.0, 0.0, 0.0, 120.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        );
+
+        let swap_err = stereo
+            .iter()
+            .zip(&swapped)
+            .map(|((sl, sr), (wl, wr))| (sl - wr).abs().max((sr - wl).abs()))
+            .fold(0.0f32, f32::max);
+        let phase_err = stereo
+            .iter()
+            .zip(&phase_l)
+            .map(|((sl, sr), (pl, pr))| (sl + pl).abs().max((sr - pr).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(swap_err < 0.001);
+        assert!(left_only.iter().map(|(_, r)| r.abs()).fold(0.0f32, f32::max) < 0.001);
+        assert!(phase_err < 0.001);
+    }
 }
