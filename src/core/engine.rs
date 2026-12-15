@@ -13,8 +13,8 @@ use anyhow::Result;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::core::audio::{
-    AudioBackend, BackendPreference, NullBackend, RenderFn, SharedState, select_backend,
-    select_backend_for_device,
+    AudioBackend, BackendPreference, LIVE_INPUT_RING_CAPACITY, LiveInputStream, NullBackend,
+    RenderFn, SharedState, select_backend, select_backend_for_device,
 };
 use crate::core::effects::{EFFECT_RING_CAPACITY, EffectHandoff, EffectInstance};
 use crate::core::render::{
@@ -45,6 +45,7 @@ impl AudioThread {
     fn process(&mut self, out: &mut [f32]) {
         self.core.drain_samples();
         self.core.drain_effects();
+        self.core.drain_live_input();
         while let Ok(command) = self.consumer.pop() {
             self.core.apply(command);
         }
@@ -86,6 +87,9 @@ pub struct AudioEngine {
     sample_producer: Option<Producer<SampleMsg>>,
     sample_returns: Option<Consumer<Box<SampleTable>>>,
     effects: Mutex<EffectControl>,
+    live_input: Option<LiveInputStream>,
+    live_input_handoff: Producer<Consumer<f32>>,
+    live_input_returns: Consumer<Consumer<f32>>,
     shared: Arc<SharedState>,
     master_level: Arc<AtomicU32>,
     master_metrics: Arc<[AtomicU32; 7]>,
@@ -145,10 +149,13 @@ impl AudioEngine {
             RingBuffer::<EffectHandoff>::new(EFFECT_RING_CAPACITY);
         let (return_producer, return_consumer) =
             RingBuffer::<Box<EffectInstance>>::new(EFFECT_RING_CAPACITY);
+        let (live_input_handoff, live_input_handoff_consumer) = RingBuffer::<Consumer<f32>>::new(4);
+        let (live_input_return_producer, live_input_returns) = RingBuffer::<Consumer<f32>>::new(4);
 
         let mut core = RenderCore::new(song, sample_rate);
         core.set_sample_ring(sample_consumer, sample_return_producer);
         core.set_effect_rings(effect_consumer, return_producer);
+        core.set_live_input_rings(live_input_handoff_consumer, live_input_return_producer);
         core.set_scope(shared.clone());
         let master_level = Arc::new(AtomicU32::new(0));
         let master_metrics = Arc::new([
@@ -207,6 +214,9 @@ impl AudioEngine {
                 last_chains,
                 last_master_chain,
             }),
+            live_input: None,
+            live_input_handoff,
+            live_input_returns,
             shared,
             master_level,
             master_metrics,
@@ -379,6 +389,22 @@ impl AudioEngine {
         }
     }
 
+    /// Start or stop the low-latency live audio input stream for monitored tracks.
+    pub fn set_live_input(&mut self, active: bool, device: Option<&str>) -> Result<()> {
+        while let Ok(old) = self.live_input_returns.pop() {
+            drop(old);
+        }
+        self.live_input = None;
+        if !active {
+            return Ok(());
+        }
+        let (producer, consumer) = RingBuffer::<f32>::new(LIVE_INPUT_RING_CAPACITY);
+        let stream = LiveInputStream::open(device, producer)?;
+        let _ = self.live_input_handoff.push(consumer);
+        self.live_input = Some(stream);
+        Ok(())
+    }
+
     /// Free any effect instances returned by the audio thread.
     pub fn collect_garbage(&self) {
         if let Ok(mut effects) = self.effects.lock() {
@@ -542,6 +568,10 @@ impl AudioEngine {
                 pan: track.pan,
                 muted: track.muted,
                 solo: track.solo,
+            });
+            ok &= self.send(RtCommand::SetTrackMonitor {
+                track: track_id,
+                enabled: track.monitor,
             });
             ok &= self.set_effects(track_index, &EffectChain::from_effects(&track.effects));
             ok &= self.set_automation(track_index, &track.automation_lanes);

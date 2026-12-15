@@ -285,6 +285,100 @@ describe('AudioRecorder', () => {
 			writable: true
 		});
 	});
+	test('start surfaces permission denial to lastError and session.report', async () => {
+		const reported: string[] = [];
+		const recorder = new AudioRecorder({
+			request: () => Promise.resolve(true),
+			report: (msg) => reported.push(msg)
+		});
+		const originalNavigator = globalThis.navigator;
+		const denied = Object.assign(new Error('Permission denied'), { name: 'NotAllowedError' });
+		Object.defineProperty(globalThis, 'navigator', {
+			value: {
+				mediaDevices: {
+					getUserMedia: () => Promise.reject(denied)
+				}
+			},
+			configurable: true,
+			writable: true
+		});
+
+		const started = await recorder.start(1, 4);
+		expect(started).toBe(false);
+		expect(recorder.isRecording).toBe(false);
+		expect(recorder.lastError).toBe(
+			'Microphone permission denied. Enable Microphone access for Cassette in System Settings.'
+		);
+		expect(reported).toEqual([
+			'Microphone permission denied. Enable Microphone access for Cassette in System Settings.'
+		]);
+
+		Object.defineProperty(globalThis, 'navigator', {
+			value: originalNavigator,
+			configurable: true,
+			writable: true
+		});
+	});
+
+	test('start passes selected deviceId and stops mic tracks on cleanup', async () => {
+		let capturedConstraints: unknown = null;
+		let tracksStopped = 0;
+		const mockStream = {
+			getTracks: () => [
+				{
+					stop: () => {
+						tracksStopped += 1;
+					}
+				}
+			]
+		};
+		const recorder = new AudioRecorder({
+			request: () => Promise.resolve(true),
+			report: () => {}
+		});
+		const origNav = globalThis.navigator;
+		const origWin = globalThis.window;
+		Object.defineProperty(globalThis, 'navigator', {
+			value: {
+				mediaDevices: {
+					getUserMedia: (constraints: unknown) => {
+						capturedConstraints = constraints;
+						return Promise.resolve(mockStream);
+					}
+				}
+			},
+			configurable: true,
+			writable: true
+		});
+		Object.defineProperty(globalThis, 'window', {
+			value: {},
+			configurable: true,
+			writable: true
+		});
+
+		const started = await recorder.start(0, 0, 'usb-mic-1');
+		expect(started).toBe(false);
+		expect(tracksStopped).toBe(1);
+		expect(capturedConstraints).toEqual({
+			audio: {
+				echoCancellation: false,
+				noiseSuppression: false,
+				autoGainControl: false,
+				deviceId: { ideal: 'usb-mic-1' }
+			}
+		});
+
+		Object.defineProperty(globalThis, 'navigator', {
+			value: origNav,
+			configurable: true,
+			writable: true
+		});
+		Object.defineProperty(globalThis, 'window', {
+			value: origWin,
+			configurable: true,
+			writable: true
+		});
+	});
 });
 
 describe('DragController block mismatch guard', () => {

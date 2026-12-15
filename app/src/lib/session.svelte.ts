@@ -236,6 +236,18 @@ class Session {
 		}
 	}
 
+	/** Toggle live input monitoring on an audio track. */
+	toggleTrackMonitor(track: number): void {
+		const target = this.snapshot?.tracks[track];
+		if (target?.kind !== 'audio') return;
+		this.dispatch({
+			setTrackMonitor: {
+				track,
+				enabled: !(target.monitor ?? false)
+			}
+		});
+	}
+
 	private async startAudioTake(track: number): Promise<void> {
 		const startBeats = Math.max(
 			0,

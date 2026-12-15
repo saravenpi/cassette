@@ -918,6 +918,129 @@ pub fn list_audio_devices() -> AudioDeviceList {
     }
 }
 
+/// Capacity of the lock-free mono ring buffer used for low-latency live input monitoring.
+pub const LIVE_INPUT_RING_CAPACITY: usize = 8192;
+
+#[cfg(feature = "cpal")]
+fn find_input_device(device_name: Option<&str>) -> Result<cpal::Device> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let host = cpal::default_host();
+    if let Some(wanted) = device_name.filter(|s| !s.is_empty() && *s != "default") {
+        let found = host.input_devices().ok().and_then(|mut devs| {
+            devs.find(|d| d.name().ok().as_deref() == Some(wanted))
+        });
+        return found
+            .or_else(|| host.default_input_device())
+            .ok_or_else(|| anyhow!("audio input device {wanted:?} not found"));
+    }
+    host.default_input_device()
+        .ok_or_else(|| anyhow!("no audio input device available"))
+}
+
+#[cfg(feature = "cpal")]
+fn build_live_input_stream<T, F>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    channels: usize,
+    mut producer: rtrb::Producer<f32>,
+    to_f32: F,
+) -> Result<cpal::Stream>
+where
+    T: cpal::SizedSample,
+    F: Fn(T) -> f32 + Send + 'static,
+{
+    use cpal::traits::DeviceTrait;
+    let inv = 1.0 / channels as f32;
+    device
+        .build_input_stream(
+            config,
+            move |data: &[T], _: &cpal::InputCallbackInfo| {
+                for frame in data.chunks(channels) {
+                    let sum: f32 = frame.iter().map(|&s| to_f32(s)).sum();
+                    let _ = producer.push(sum * inv);
+                }
+            },
+            |_err| {},
+            None,
+        )
+        .map_err(|e| anyhow!("failed to build live input stream: {e}"))
+}
+
+#[cfg(feature = "cpal")]
+fn build_format_live_stream(
+    device: &cpal::Device,
+    supported: cpal::SupportedStreamConfig,
+    producer: rtrb::Producer<f32>,
+) -> Result<cpal::Stream> {
+    let format = supported.sample_format();
+    let mut config: cpal::StreamConfig = supported.config();
+    if let cpal::SupportedBufferSize::Range { min, max } = supported.buffer_size() {
+        config.buffer_size = cpal::BufferSize::Fixed(256.clamp(*min, *max));
+    }
+    let ch = (config.channels as usize).max(1);
+    match format {
+        cpal::SampleFormat::F32 => {
+            build_live_input_stream::<f32, _>(device, &config, ch, producer, |s| s)
+        }
+        cpal::SampleFormat::I16 => {
+            build_live_input_stream::<i16, _>(device, &config, ch, producer, |s| {
+                f32::from(s) / 32_768.0
+            })
+        }
+        cpal::SampleFormat::U16 => {
+            build_live_input_stream::<u16, _>(device, &config, ch, producer, |s| {
+                (f32::from(s) - 32_768.0) / 32_768.0
+            })
+        }
+        other => Err(anyhow!("unsupported input format {other:?}")),
+    }
+}
+
+/// Low-latency live audio input stream that feeds a lock-free `rtrb` ring buffer.
+pub struct LiveInputStream {
+    #[cfg(feature = "cpal")]
+    stream: Option<cpal::Stream>,
+}
+
+impl LiveInputStream {
+    /// Open a `cpal` input stream on the selected (or default) device, pushing mono `f32` samples
+    /// into `producer` with zero allocations on the audio callback thread.
+    pub fn open(device_name: Option<&str>, producer: rtrb::Producer<f32>) -> Result<Self> {
+        #[cfg(feature = "cpal")]
+        {
+            use cpal::traits::{DeviceTrait, StreamTrait};
+            let device = find_input_device(device_name)?;
+            let supported = device
+                .default_input_config()
+                .map_err(|e| anyhow!("no input config: {e}"))?;
+            let stream = build_format_live_stream(&device, supported, producer)?;
+            stream
+                .play()
+                .map_err(|e| anyhow!("failed to start live input stream: {e}"))?;
+            Ok(Self {
+                stream: Some(stream),
+            })
+        }
+        #[cfg(not(feature = "cpal"))]
+        {
+            let _ = (device_name, producer);
+            Err(anyhow!("cpal feature is not enabled"))
+        }
+    }
+}
+
+impl Drop for LiveInputStream {
+    fn drop(&mut self) {
+        #[cfg(feature = "cpal")]
+        {
+            use cpal::traits::StreamTrait;
+            if let Some(stream) = self.stream.take() {
+                let _ = stream.pause();
+            }
+        }
+    }
+}
+
 /// Active audio input recording session running on a dedicated thread.
 pub struct AudioInputRecorder {
     stop_tx: Option<Sender<()>>,

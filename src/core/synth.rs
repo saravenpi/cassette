@@ -993,6 +993,7 @@ struct TrackVoices {
     smoothed_pan: f32,
     muted: bool,
     solo: bool,
+    monitor: bool,
     enabled_gain: f32,
     last_pitch: Option<u8>,
 }
@@ -1014,6 +1015,7 @@ impl TrackVoices {
             smoothed_pan: 0.0,
             muted: false,
             solo: false,
+            monitor: false,
             enabled_gain: if instrument.enabled { 1.0 } else { 0.0 },
             last_pitch: None,
         }
@@ -1833,6 +1835,20 @@ impl SynthEngine {
         self.active_voices > 0
     }
 
+    /// Enable or disable live input monitoring on one track.
+    pub fn set_track_monitor(&mut self, track: usize, enabled: bool) {
+        if let Some(slot) = self.tracks.get_mut(track) {
+            slot.monitor = enabled;
+        }
+    }
+
+    /// Whether any active track is monitoring live audio input.
+    pub fn any_monitoring(&self) -> bool {
+        self.tracks[..self.track_count]
+            .iter()
+            .any(|track| track.monitor)
+    }
+
     /// Whether any track's delay or reverb tail may still be audible.
     pub fn is_ringing(&self) -> bool {
         self.tracks[..self.track_count]
@@ -1853,8 +1869,17 @@ impl SynthEngine {
     /// so a tail keeps its state across a mute and a meter keeps moving.
     /// Rendering continues past the last voice while any chain still rings.
     pub fn process_frame(&mut self, peaks: &mut [f32; MAX_TRACKS]) -> (f32, f32) {
+        self.process_frame_with_input(peaks, 0.0)
+    }
+
+    /// Render one stereo frame, mixing `live_input` into monitored tracks before insert effects.
+    pub fn process_frame_with_input(
+        &mut self,
+        peaks: &mut [f32; MAX_TRACKS],
+        live_input: f32,
+    ) -> (f32, f32) {
         self.scope_sample = 0.0;
-        if self.active_voices == 0 && !self.is_ringing() {
+        if self.active_voices == 0 && !self.is_ringing() && !self.any_monitoring() {
             if self.master_meter.level() > 1e-4
                 || self.master_peak > 0.0
                 || self.master_rms_l > 1e-4
@@ -2028,6 +2053,11 @@ impl SynthEngine {
                         finished += 1;
                     }
                 }
+            }
+
+            if track.monitor {
+                v_l += live_input;
+                v_r += live_input;
             }
 
             if self.scope_track == Some(ti) {

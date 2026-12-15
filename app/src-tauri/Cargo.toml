@@ -29,7 +29,7 @@ tauri = { version = "2", features = [] }
 # The engine, with real device output. Without the `cpal` feature it would only
 # run the silent backend. Needs the platform audio headers:
 #   sudo apt install libasound2-dev
-cassette = { path = "../..", features = ["cpal"] }
+cassette = { path = "../..", features = ["cpal", "midir"] }
 tauri-plugin-dialog = "2.8.3"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"

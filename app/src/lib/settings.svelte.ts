@@ -1,10 +1,11 @@
-import { sendNow } from './api';
+import { selectMidiInput, sendNow } from './api';
 
 export type SettingsTab = 'audio' | 'updates' | 'general';
 
 const STORAGE_KEY_AUTO_UPDATE = 'cassette:autoUpdate';
 const STORAGE_KEY_OUTPUT_DEVICE = 'cassette:outputDevice';
 const STORAGE_KEY_INPUT_DEVICE = 'cassette:inputDevice';
+const STORAGE_KEY_MIDI_INPUT = 'cassette:midiInput';
 
 function loadAutoUpdate(): boolean {
 	try {
@@ -45,7 +46,10 @@ export class SettingsStore {
 	autoUpdate = $state(loadAutoUpdate());
 	outputDevice = $state(loadString(STORAGE_KEY_OUTPUT_DEVICE, 'default'));
 	inputDevice = $state(loadString(STORAGE_KEY_INPUT_DEVICE, 'default'));
+	midiInput = $state(loadString(STORAGE_KEY_MIDI_INPUT, 'none'));
+	midiStatus = $state<string | null>(null);
 	private syncedOutputDevice = false;
+	private syncedMidiInput = false;
 
 	get open(): boolean {
 		return this.isOpen;
@@ -92,11 +96,44 @@ export class SettingsStore {
 		if (this.outputDevice && this.outputDevice !== 'default') {
 			sendNow({ setOutputDevice: { device: this.outputDevice } });
 		}
+		if (this.inputDevice && this.inputDevice !== 'default') {
+			sendNow({ setInputDevice: { device: this.inputDevice } });
+		}
 	};
 
 	setInputDevice = (device: string): void => {
 		this.inputDevice = device;
 		saveString(STORAGE_KEY_INPUT_DEVICE, device);
+		sendNow({ setInputDevice: { device: device === 'default' ? null : device } });
+	};
+
+	setMidiInput = (port: string): void => {
+		this.midiInput = port;
+		this.syncedMidiInput = true;
+		this.midiStatus = null;
+		saveString(STORAGE_KEY_MIDI_INPUT, port);
+		const target = port === 'none' ? null : port;
+		void selectMidiInput(target)
+			.then((connected) => {
+				this.midiStatus = connected ? `Connected: ${connected}` : null;
+			})
+			.catch((error: unknown) => {
+				this.midiStatus = error instanceof Error ? error.message : String(error);
+			});
+	};
+
+	syncMidiInput = (): void => {
+		if (this.syncedMidiInput) return;
+		this.syncedMidiInput = true;
+		if (this.midiInput && this.midiInput !== 'none') {
+			void selectMidiInput(this.midiInput)
+				.then((connected) => {
+					this.midiStatus = connected ? `Connected: ${connected}` : null;
+				})
+				.catch((error: unknown) => {
+					this.midiStatus = error instanceof Error ? error.message : String(error);
+				});
+		}
 	};
 }
 

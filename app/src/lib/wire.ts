@@ -160,6 +160,7 @@ export interface TrackView {
 	pan: number;
 	muted: boolean;
 	solo: boolean;
+	monitor?: boolean;
 	level: number;
 	peak?: number;
 	colorIndex: number;
@@ -349,6 +350,8 @@ export type EngineEvent =
 			};
 	  }
 	| { setOutputDevice: { device: string | null } }
+	| { setInputDevice: { device: string | null } }
+	| { setTrackMonitor: { track: number; enabled: boolean } }
 	| {
 			addNote: {
 				track: number;

@@ -7,30 +7,40 @@ export interface RecordedAudio {
 
 interface RecordingSession {
 	request(event: unknown): Promise<boolean>;
+	report?(message: string): void;
+}
+
+export function formatMicrophoneError(error: unknown): string {
+	const name =
+		typeof error === 'object' && error !== null && 'name' in error
+			? String((error as { name?: unknown }).name ?? '')
+			: '';
+	const detail = error instanceof Error ? error.message : String(error ?? '');
+	if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || /permission denied|not allowed/i.test(detail)) {
+		return 'Microphone permission denied. Enable Microphone access for Cassette in System Settings.';
+	}
+	if (name === 'NotFoundError' || name === 'DevicesNotFoundError' || /not found|no .*device/i.test(detail)) {
+		return 'No microphone found. Connect an audio input device and try again.';
+	}
+	if (name === 'NotReadableError' || name === 'TrackStartError') {
+		return 'Microphone could not be opened. Check if another application is using it.';
+	}
+	if (name === 'OverconstrainedError') return 'Selected audio input device is unavailable.';
+	if (name === 'SecurityError') return 'Microphone access is blocked in this webview context.';
+	return detail || 'Failed to access microphone.';
 }
 
 export function encodeWav(samples: Float32Array, sampleRate: number, numChannels = 1): Blob {
 	const dataSize = samples.length * 2;
 	const buffer = new ArrayBuffer(44 + dataSize);
 	const view = new DataView(buffer);
-
-	view.setUint8(0, 0x52);
-	view.setUint8(1, 0x49);
-	view.setUint8(2, 0x46);
-	view.setUint8(3, 0x46);
-
+	const writeTag = (offset: number, tag: string) => {
+		for (let i = 0; i < 4; i++) view.setUint8(offset + i, tag.charCodeAt(i));
+	};
+	writeTag(0, 'RIFF');
 	view.setUint32(4, 36 + dataSize, true);
-
-	view.setUint8(8, 0x57);
-	view.setUint8(9, 0x41);
-	view.setUint8(10, 0x56);
-	view.setUint8(11, 0x45);
-
-	view.setUint8(12, 0x66);
-	view.setUint8(13, 0x6d);
-	view.setUint8(14, 0x74);
-	view.setUint8(15, 0x20);
-
+	writeTag(8, 'WAVE');
+	writeTag(12, 'fmt ');
 	view.setUint32(16, 16, true);
 	view.setUint16(20, 1, true);
 	view.setUint16(22, numChannels, true);
@@ -38,12 +48,7 @@ export function encodeWav(samples: Float32Array, sampleRate: number, numChannels
 	view.setUint32(28, sampleRate * numChannels * 2, true);
 	view.setUint16(32, numChannels * 2, true);
 	view.setUint16(34, 16, true);
-
-	view.setUint8(36, 0x64);
-	view.setUint8(37, 0x61);
-	view.setUint8(38, 0x74);
-	view.setUint8(39, 0x61);
-
+	writeTag(36, 'data');
 	view.setUint32(40, dataSize, true);
 
 	let offset = 44;
@@ -53,12 +58,12 @@ export function encodeWav(samples: Float32Array, sampleRate: number, numChannels
 		view.setInt16(offset, int16, true);
 		offset += 2;
 	}
-
 	return new Blob([buffer], { type: 'audio/wav' });
 }
 
 export class AudioRecorder {
 	isRecording = $state(false);
+	lastError = $state<string | null>(null);
 
 	private targetTrack = 0;
 	private startBeats = 0;
@@ -78,11 +83,25 @@ export class AudioRecorder {
 		return encodeWav(samples, sampleRate, numChannels);
 	}
 
-	async start(trackIndex: number, startBeats: number): Promise<boolean> {
-		if (this.isRecording) {
-			await this.stop();
+	private async resolveSession(): Promise<RecordingSession | null> {
+		if (this.sessionRef) return this.sessionRef;
+		try {
+			const mod = await import('./session.svelte');
+			return mod.session;
+		} catch {
+			return null;
 		}
+	}
 
+	private async reportError(message: string): Promise<void> {
+		this.lastError = message;
+		const targetSession = await this.resolveSession();
+		targetSession?.report?.(message);
+	}
+
+	async start(trackIndex: number, startBeats: number, deviceId?: string | null): Promise<boolean> {
+		if (this.isRecording) await this.stop();
+		this.lastError = null;
 		this.targetTrack = trackIndex;
 		this.startBeats = startBeats;
 		this.chunks = [];
@@ -90,65 +109,58 @@ export class AudioRecorder {
 
 		try {
 			if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+				await this.reportError('Microphone access is unavailable in this webview context.');
 				return false;
 			}
-
-			this.stream = await navigator.mediaDevices.getUserMedia({
-				audio: {
-					echoCancellation: false,
-					noiseSuppression: false,
-					autoGainControl: false
-				}
-			});
+			const audio: MediaTrackConstraints = {
+				echoCancellation: false,
+				noiseSuppression: false,
+				autoGainControl: false
+			};
+			if (deviceId && deviceId !== 'default') audio.deviceId = { ideal: deviceId };
+			this.stream = await navigator.mediaDevices.getUserMedia({ audio });
 
 			const AudioCtx =
 				typeof window !== 'undefined'
 					? window.AudioContext ||
 						(window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
 					: null;
-
 			if (!AudioCtx) {
 				this.cleanup();
+				await this.reportError('Web Audio API is unavailable for microphone capture.');
 				return false;
 			}
 
 			this.audioContext = new AudioCtx();
 			this.sourceNode = this.audioContext.createMediaStreamSource(this.stream);
 			this.processor = this.audioContext.createScriptProcessor(4096, 1, 1);
-
 			this.processor.onaudioprocess = (event: AudioProcessingEvent) => {
 				if (!this.isRecording) return;
-				const input = event.inputBuffer.getChannelData(0);
-				const copy = new Float32Array(input);
+				const copy = new Float32Array(event.inputBuffer.getChannelData(0));
 				this.chunks.push(copy);
 				this.totalSamples += copy.length;
 			};
-
 			this.sourceNode.connect(this.processor);
 			this.processor.connect(this.audioContext.destination);
-
 			this.isRecording = true;
 			return true;
-		} catch {
+		} catch (error) {
 			this.cleanup();
 			this.isRecording = false;
+			await this.reportError(formatMicrophoneError(error));
 			return false;
 		}
 	}
 
 	async stop(): Promise<RecordedAudio | null> {
 		if (!this.isRecording && this.chunks.length === 0) {
+			this.cleanup();
 			return null;
 		}
-
 		this.isRecording = false;
 		const sampleRate = this.audioContext?.sampleRate ?? 44100;
-
 		this.cleanup();
-
-		if (this.totalSamples === 0) {
-			return null;
-		}
+		if (this.totalSamples === 0) return null;
 
 		const pcm = new Float32Array(this.totalSamples);
 		let offset = 0;
@@ -159,38 +171,20 @@ export class AudioRecorder {
 		this.chunks = [];
 		this.totalSamples = 0;
 
-		const wavBlob = encodeWav(pcm, sampleRate);
-		const arrayBuffer = await wavBlob.arrayBuffer();
-		const bytes = new Uint8Array(arrayBuffer);
+		const bytes = new Uint8Array(await encodeWav(pcm, sampleRate).arrayBuffer());
 		const filename = `recording_${Date.now()}_track${this.targetTrack + 1}.wav`;
-
 		let wavPath: string | null = null;
 		try {
 			wavPath = await saveRecordedSample(filename, bytes);
-		} catch {
-			wavPath = null;
+		} catch (error) {
+			await this.reportError(error instanceof Error ? error.message : 'Failed to save recorded audio.');
 		}
-
-		let targetSession = this.sessionRef;
-		if (!targetSession) {
-			try {
-				const mod = await import('./session.svelte');
-				targetSession = mod.session;
-			} catch {
-				targetSession = null;
-			}
-		}
-
+		const targetSession = await this.resolveSession();
 		if (wavPath !== null && targetSession) {
 			await targetSession.request({
-				importSample: {
-					track: this.targetTrack,
-					path: wavPath,
-					startBeats: this.startBeats
-				}
+				importSample: { track: this.targetTrack, path: wavPath, startBeats: this.startBeats }
 			});
 		}
-
 		return { pcm, sampleRate };
 	}
 
@@ -210,9 +204,7 @@ export class AudioRecorder {
 		}
 		if (this.audioContext) {
 			try {
-				if (this.audioContext.state !== 'closed') {
-					void this.audioContext.close();
-				}
+				if (this.audioContext.state !== 'closed') void this.audioContext.close();
 			} catch {}
 			this.audioContext = null;
 		}

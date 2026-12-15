@@ -159,6 +159,14 @@ export function getAudioDevices(): Promise<AudioDeviceList> {
 	return invoke<AudioDeviceList>('get_audio_devices');
 }
 
+export function listMidiInputs(): Promise<string[]> {
+	return invoke<string[]>('list_midi_inputs');
+}
+
+export function selectMidiInput(port: string | null): Promise<string | null> {
+	return invoke<string | null>('select_midi_input', { port });
+}
+
 export function startNativeAudioRecording(device: string | null): Promise<void> {
 	return invoke<void>('start_audio_recording', { device });
 }

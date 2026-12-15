@@ -130,7 +130,6 @@
       "website/src/routes/download/+page.svelte": 1
     },
     "gen.nesting": {
-      "app/src/lib/audioRecording.svelte.ts": 1,
       "app/src/lib/audioRecording.test.ts": 1,
       "app/src/lib/components/PianoRoll.svelte": 1,
       "app/src/lib/components/TrackHeader.svelte": 1,
