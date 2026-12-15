@@ -13,6 +13,7 @@
 	import { onDestroy, onMount } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 
+	import { isEffectParamAutomated } from '$lib/automation';
 	import { addableKinds, dropIndex, indicatorX, moveTarget, specFor, type Span } from '$lib/chain';
 	import { effectDrag } from '$lib/effectDrag.svelte';
 	import { deviceMenu, type MenuEntry } from '$lib/menu';
@@ -320,6 +321,14 @@
 										spec={param}
 										value={effect.params[p] ?? param.default}
 										label="{param.name} of {effect.name}"
+										automated={index !== MASTER_TRACK && isEffectParamAutomated(track, at, p)}
+										automationColor={accent}
+										onShowAutomation={index === MASTER_TRACK
+											? undefined
+											: () =>
+													session.showAutomationFor(index, {
+														effectParam: { effectIndex: at, paramIndex: p }
+													})}
 										onbegin={() => session.dispatch('checkpoint')}
 										oninput={(value) => session.queueEffectParam(index, at, p, value)}
 									/>

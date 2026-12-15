@@ -159,7 +159,7 @@
 		if (!onShowAutomation) return;
 		event.preventDefault();
 		event.stopPropagation();
-		menu.open(event.clientX, event.clientY, [{ kind: 'action', label: 'Show Automation', run: onShowAutomation }]);
+		menu.open(event.clientX, event.clientY, [{ kind: 'item', label: 'Show Automation', run: onShowAutomation }]);
 	}}
 >
 	<span class="name" aria-hidden="true">{spec.name}</span>

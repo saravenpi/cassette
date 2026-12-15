@@ -104,11 +104,14 @@ export function findAutomationLane(
 	return lanes.find((lane) => automationTargetMatches(lane.target, target)) ?? null;
 }
 
-function shapeCurve(t: number, curve: number): number {
-	const clamped = Math.max(0, Math.min(1, t));
-	if (Math.abs(curve) < 1e-4) return clamped;
-	if (curve > 0) return Math.pow(clamped, 1 + 4 * curve);
-	return 1 - Math.pow(1 - clamped, 1 - 4 * curve);
+export function isEffectParamAutomated(
+	track: Pick<TrackView, 'automationLanes'> | undefined,
+	effectIndex: number,
+	paramIndex: number
+): boolean {
+	if (!track) return false;
+	const lane = findAutomationLane(track, { effectParam: { effectIndex, paramIndex } });
+	return lane !== null && lane.enabled && lane.points.length > 0;
 }
 
 export function automationPath(
@@ -135,7 +138,8 @@ export function automationPath(
 		const steps = Math.min(16, Math.max(4, Math.ceil((bx - ax) / 14)));
 		for (let s = 1; s < steps; s++) {
 			const frac = s / steps;
-			const shaped = shapeCurve(frac, a.curve);
+			const shaped =
+				a.curve > 0 ? Math.pow(frac, 1 + 4 * a.curve) : 1 - Math.pow(1 - frac, 1 - 4 * a.curve);
 			coords.push([ax + (bx - ax) * frac, yFor(a.value + (b.value - a.value) * shaped)]);
 		}
 	}

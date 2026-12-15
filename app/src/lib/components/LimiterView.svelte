@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
+	import { isEffectParamAutomated } from '$lib/automation';
 	import { specFor } from '$lib/chain';
 	import { trackColor } from '$lib/palette';
 	import { session } from '$lib/session.svelte';
@@ -123,6 +124,13 @@
 					spec={param}
 					label={param.name}
 					value={effect.params[p] ?? param.default}
+					automated={isEffectParamAutomated(session.snapshot?.tracks[index], at, p)}
+					onShowAutomation={index === MASTER_TRACK
+						? undefined
+						: () =>
+								session.showAutomationFor(index, {
+									effectParam: { effectIndex: at, paramIndex: p }
+								})}
 					onbegin={() => session.dispatch('checkpoint')}
 					oninput={(value) => setParam(p, value)}
 				/>

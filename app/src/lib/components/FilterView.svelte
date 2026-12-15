@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { isEffectParamAutomated } from '$lib/automation';
 	import { specFor } from '$lib/chain';
 	import { formatFreq, freqToX, xToFreq } from '$lib/eqEight';
 	import { trackColor } from '$lib/palette';
@@ -152,6 +153,13 @@
 							spec={spec.params[p]}
 							label={spec.params[p].name}
 							value={effect.params[p] ?? spec.params[p].default}
+							automated={isEffectParamAutomated(session.snapshot?.tracks[index], at, p)}
+							onShowAutomation={index === MASTER_TRACK
+								? undefined
+								: () =>
+										session.showAutomationFor(index, {
+											effectParam: { effectIndex: at, paramIndex: p }
+										})}
 							onbegin={() => session.dispatch('checkpoint')}
 							oninput={(value) => setParam(p, value)}
 						/>

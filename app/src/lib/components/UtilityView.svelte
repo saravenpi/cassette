@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
+	import { isEffectParamAutomated } from '$lib/automation';
 	import { specFor } from '$lib/chain';
 	import { trackColor } from '$lib/palette';
 	import { session } from '$lib/session.svelte';
@@ -186,16 +187,16 @@
 		{#if spec !== null}
 			<div class="knobs-row">
 				{#if spec.params[0]}
-					<Knob spec={spec.params[0]} label="Utility Gain" value={gainDb} onbegin={() => session.dispatch('checkpoint')} oninput={(v) => setParam(0, v)} />
+					<Knob spec={spec.params[0]} label="Utility Gain" value={gainDb} automated={isEffectParamAutomated(session.snapshot?.tracks[index], at, 0)} onShowAutomation={index === MASTER_TRACK ? undefined : () => session.showAutomationFor(index, { effectParam: { effectIndex: at, paramIndex: 0 } })} onbegin={() => session.dispatch('checkpoint')} oninput={(v) => setParam(0, v)} />
 				{/if}
 				{#if spec.params[1]}
-					<Knob spec={spec.params[1]} label="Utility Width" value={width} disabled={monoOn || mode === 2 || mode === 3} onbegin={() => session.dispatch('checkpoint')} oninput={(v) => setParam(1, v)} />
+					<Knob spec={spec.params[1]} label="Utility Width" value={width} disabled={monoOn || mode === 2 || mode === 3} automated={isEffectParamAutomated(session.snapshot?.tracks[index], at, 1)} onShowAutomation={index === MASTER_TRACK ? undefined : () => session.showAutomationFor(index, { effectParam: { effectIndex: at, paramIndex: 1 } })} onbegin={() => session.dispatch('checkpoint')} oninput={(v) => setParam(1, v)} />
 				{/if}
 				{#if spec.params[2]}
-					<Knob spec={spec.params[2]} label="Utility Balance" value={balance} onbegin={() => session.dispatch('checkpoint')} oninput={(v) => setParam(2, v)} />
+					<Knob spec={spec.params[2]} label="Utility Balance" value={balance} automated={isEffectParamAutomated(session.snapshot?.tracks[index], at, 2)} onShowAutomation={index === MASTER_TRACK ? undefined : () => session.showAutomationFor(index, { effectParam: { effectIndex: at, paramIndex: 2 } })} onbegin={() => session.dispatch('checkpoint')} oninput={(v) => setParam(2, v)} />
 				{/if}
 				{#if spec.params[4]}
-					<Knob spec={spec.params[4]} label="Utility Bass Mono Frequency" value={bassFreq} disabled={!bassMonoOn || monoOn} onbegin={() => session.dispatch('checkpoint')} oninput={(v) => setParam(4, v)} />
+					<Knob spec={spec.params[4]} label="Utility Bass Mono Frequency" value={bassFreq} disabled={!bassMonoOn || monoOn} automated={isEffectParamAutomated(session.snapshot?.tracks[index], at, 4)} onShowAutomation={index === MASTER_TRACK ? undefined : () => session.showAutomationFor(index, { effectParam: { effectIndex: at, paramIndex: 4 } })} onbegin={() => session.dispatch('checkpoint')} oninput={(v) => setParam(4, v)} />
 				{/if}
 			</div>
 		{/if}
