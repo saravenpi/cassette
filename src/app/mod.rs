@@ -38,7 +38,7 @@ use crate::core::render::{NO_SCOPE, RtCommand};
 use crate::core::sample::{SampleMsg, SampleTable, Slot, SlotAllocator};
 use crate::events::Event;
 use crate::events::bus::EventBus;
-use crate::models::{Instrument, Song};
+use crate::models::{Instrument, Song, TrackKind};
 use crate::ui::view::{BlockView, Cursor, EffectSpecView, EffectView, TrackView, UiState};
 
 use history::History;
@@ -99,6 +99,8 @@ pub struct App {
     pub(crate) progress_reporter: Option<Box<dyn Fn(Option<f32>) + Send>>,
     /// Track the engine's scope captures, as last accepted by the engine.
     scoped_track: Option<usize>,
+    /// Selected audio input device name for live monitoring (`None` = system default).
+    input_device: Option<String>,
     tap_times: Vec<std::time::Instant>,
 }
 
@@ -173,6 +175,7 @@ impl App {
             export_progress: None,
             progress_reporter: None,
             scoped_track: None,
+            input_device: None,
             tap_times: Vec::new(),
         }
     }
@@ -294,6 +297,8 @@ impl App {
                 fade_out_beats,
             } => self.set_block_fades(track, block, fade_in_beats, fade_out_beats),
             Event::SetOutputDevice { device } => self.set_output_device(device),
+            Event::SetInputDevice { device } => self.set_input_device(device),
+            Event::SetTrackMonitor { track, enabled } => self.set_track_monitor(track, enabled),
             Event::AddNote {
                 track,
                 block,
@@ -583,6 +588,7 @@ impl App {
                     let _ = self.load_sample_source(&source);
                 }
                 self.resync();
+                self.sync_live_input();
                 self.send(RtCommand::Seek { beats: pos_beats });
                 if was_playing {
                     self.send(RtCommand::Play);
@@ -597,6 +603,56 @@ impl App {
             Err(error) => {
                 self.status = format!("failed to switch output device: {error}");
             }
+        }
+    }
+
+    pub(crate) fn set_input_device(&mut self, device: Option<String>) {
+        self.input_device = device.filter(|name| !name.is_empty() && name != "default");
+        if self.any_track_monitored() {
+            self.sync_live_input();
+        }
+    }
+
+    pub(crate) fn set_track_monitor(&mut self, track: usize, enabled: bool) {
+        let Some(slot) = self.song.tracks.get_mut(track) else {
+            return;
+        };
+        if slot.kind != TrackKind::Audio {
+            return;
+        }
+        slot.monitor = enabled;
+        self.send(RtCommand::SetTrackMonitor {
+            track: track as u8,
+            enabled,
+        });
+        if let Err(error) = self
+            .engine
+            .set_live_input(self.any_track_monitored(), self.input_device.as_deref())
+        {
+            if let Some(slot) = self.song.tracks.get_mut(track) {
+                slot.monitor = false;
+            }
+            self.send(RtCommand::SetTrackMonitor {
+                track: track as u8,
+                enabled: false,
+            });
+            self.status = format!("live input monitoring unavailable: {error}");
+        }
+    }
+
+    fn any_track_monitored(&self) -> bool {
+        self.song
+            .tracks
+            .iter()
+            .any(|track| track.kind == TrackKind::Audio && track.monitor)
+    }
+
+    fn sync_live_input(&mut self) {
+        if let Err(error) = self
+            .engine
+            .set_live_input(self.any_track_monitored(), self.input_device.as_deref())
+        {
+            self.status = format!("live input monitoring unavailable: {error}");
         }
     }
 
@@ -676,6 +732,7 @@ impl App {
                 pan: track.pan,
                 muted: track.muted,
                 solo: track.solo,
+                monitor: track.monitor,
                 level: self.meters.level(index),
                 peak: self.meters.peak(index),
                 blocks: track

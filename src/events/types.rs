@@ -151,6 +151,15 @@ pub enum Event {
     SetOutputDevice {
         device: Option<String>,
     },
+    /// Select the audio input device for live monitoring, or `None` for the system default.
+    SetInputDevice {
+        device: Option<String>,
+    },
+    /// Enable or disable live audio input monitoring on a track.
+    SetTrackMonitor {
+        track: usize,
+        enabled: bool,
+    },
     /// Append an empty block to the selected track.
     AddBlock,
     /// Remove the block under the cursor.

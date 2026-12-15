@@ -233,6 +233,10 @@ pub enum RtCommand {
         muted: bool,
         solo: bool,
     },
+    SetTrackMonitor {
+        track: u8,
+        enabled: bool,
+    },
     Seek {
         beats: f32,
     },
@@ -409,6 +413,12 @@ pub struct RenderCore {
     active_block: [Option<u32>; MAX_TRACKS],
     /// Where the scoped track's frames go, once the engine hands it over.
     shared: Option<Arc<SharedState>>,
+    /// Lock-free consumer of live audio input samples for monitored tracks.
+    live_input: Option<rtrb::Consumer<f32>>,
+    /// Incoming live-input consumers handed off from the control thread.
+    live_input_handoff: Option<rtrb::Consumer<rtrb::Consumer<f32>>>,
+    /// Replaced live-input consumers returned to the control thread for deallocation.
+    live_input_return: Option<rtrb::Producer<rtrb::Consumer<f32>>>,
 }
 
 impl RenderCore {
@@ -426,6 +436,7 @@ impl RenderCore {
                 track.muted,
                 track.solo,
             );
+            synth.set_track_monitor(i, track.monitor);
         }
         for (i, track) in song.tracks.iter().enumerate() {
             synth.set_effects(i, &EffectChain::from_effects(&track.effects));
@@ -446,6 +457,9 @@ impl RenderCore {
             count_in_total: 0,
             active_block: [None; MAX_TRACKS],
             shared: None,
+            live_input: None,
+            live_input_handoff: None,
+            live_input_return: None,
         };
         core.set_tempo(song.bpm());
         core
@@ -690,6 +704,9 @@ impl RenderCore {
             RtCommand::SetScopeTrack { track } => self
                 .synth
                 .set_scope_track((track != NO_SCOPE).then_some(track as usize)),
+            RtCommand::SetTrackMonitor { track, enabled } => {
+                self.synth.set_track_monitor(track as usize, enabled)
+            }
         }
     }
 
@@ -784,9 +801,66 @@ impl RenderCore {
         self.synth.drain_effects();
     }
 
+    /// Hand the render core the control thread's ends of the live-input handoff rings.
+    pub fn set_live_input_rings(
+        &mut self,
+        handoff: rtrb::Consumer<rtrb::Consumer<f32>>,
+        return_producer: rtrb::Producer<rtrb::Consumer<f32>>,
+    ) {
+        self.live_input_handoff = Some(handoff);
+        self.live_input_return = Some(return_producer);
+    }
+
+    /// Attach a live-input consumer directly (for tests).
+    pub fn set_live_input(&mut self, consumer: rtrb::Consumer<f32>) {
+        self.live_input = Some(consumer);
+    }
+
+    /// Swap in any newly opened live-input consumer without allocating or freeing on the RT thread.
+    pub fn drain_live_input(&mut self) {
+        let Some(handoff) = self.live_input_handoff.as_mut() else {
+            return;
+        };
+        while let Ok(next) = handoff.pop() {
+            if let Some(old) = self.live_input.replace(next)
+                && let Some(ret) = self.live_input_return.as_mut()
+            {
+                let _ = ret.push(old);
+            }
+        }
+    }
+
     /// Push an effect instance directly into a track's incoming slots (for tests).
     pub fn push_effect_handoff(&mut self, track: u8, id: u32, instance: Box<EffectInstance>) {
         self.synth.push_handoff(track, id, instance);
+    }
+
+    fn prepare_live_input(&mut self, frames: usize) -> bool {
+        let monitoring = self.synth.any_monitoring();
+        let Some(consumer) = self.live_input.as_mut() else {
+            return monitoring;
+        };
+        if !monitoring {
+            while consumer.pop().is_ok() {}
+            return false;
+        }
+        let excess = consumer.slots().saturating_sub(frames.max(512) * 2);
+        for _ in 0..excess {
+            if consumer.pop().is_err() {
+                break;
+            }
+        }
+        true
+    }
+
+    fn next_live_sample(&mut self, monitoring: bool) -> f32 {
+        if !monitoring {
+            return 0.0;
+        }
+        self.live_input
+            .as_mut()
+            .and_then(|consumer| consumer.pop().ok())
+            .unwrap_or(0.0)
     }
 
     /// Render interleaved stereo `out`. Returns the per-track peaks observed.
@@ -799,6 +873,7 @@ impl RenderCore {
     pub fn process(&mut self, out: &mut [f32]) -> [f32; MAX_TRACKS] {
         let mut peaks = [0.0f32; MAX_TRACKS];
         let frames = out.len() / 2;
+        let monitoring = self.prepare_live_input(frames);
         let mut done = 0;
         while done < frames {
             let mut span = frames - done;
@@ -810,7 +885,8 @@ impl RenderCore {
             }
             for frame in done..done + span {
                 self.transport.tick_frame();
-                let (left, right) = self.synth.process_frame(&mut peaks);
+                let live_sample = self.next_live_sample(monitoring);
+                let (left, right) = self.synth.process_frame_with_input(&mut peaks, live_sample);
                 if let (Some(shared), Some(frame)) = (&self.shared, self.synth.scoped()) {
                     shared.scope.push(frame);
                 }
@@ -2047,5 +2123,29 @@ mod tests {
         core.set_notes(0, []);
         render(&mut core, 44100);
         assert_eq!(core.synth.active_voices(), 0);
+    }
+
+    #[test]
+    fn live_input_monitoring_routes_ring_buffer_through_monitored_track() {
+        let song = Song::new();
+        let mut core = RenderCore::new(&song, DEFAULT_SAMPLE_RATE);
+        let (mut prod, cons) = rtrb::RingBuffer::<f32>::new(256);
+        core.set_live_input(cons);
+
+        for _ in 0..64 {
+            let _ = prod.push(0.5);
+        }
+        let silent = render(&mut core, 64);
+        assert!(silent.iter().all(|s| *s == 0.0));
+
+        core.apply(RtCommand::SetTrackMonitor {
+            track: 2,
+            enabled: true,
+        });
+        for _ in 0..64 {
+            let _ = prod.push(0.5);
+        }
+        let monitored = render(&mut core, 64);
+        assert!(loud(&monitored));
     }
 }

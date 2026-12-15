@@ -277,6 +277,17 @@
 			{#if track.kind === 'audio'}
 				<button
 					type="button"
+					class="toggle monitor"
+					class:on={track.monitor ?? false}
+					aria-pressed={track.monitor ?? false}
+					aria-label="Monitor input on {track.name}"
+					title={track.monitor ? 'Disable live input monitoring' : 'Enable live input monitoring'}
+					onclick={() => session.toggleTrackMonitor(index)}
+				>
+					IN
+				</button>
+				<button
+					type="button"
 					class="toggle arm"
 					class:on={isArmed || isRecordingAudio}
 					aria-pressed={isArmed || isRecordingAudio}
@@ -522,6 +533,16 @@
 
 	.toggle.arm.on {
 		background: var(--alert);
+		color: #000000;
+	}
+
+	.toggle.monitor {
+		width: 22px;
+		font-size: 9px;
+	}
+
+	.toggle.monitor.on {
+		background: var(--blue);
 		color: #000000;
 	}
 

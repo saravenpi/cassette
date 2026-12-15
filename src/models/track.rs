@@ -383,6 +383,8 @@ pub struct Track {
     pub pan: f32,
     pub muted: bool,
     pub solo: bool,
+    #[serde(default)]
+    pub monitor: bool,
     /// The track's blocks, kept in start order.
     pub blocks: Vec<Block>,
     /// Insert effects, in signal order.
@@ -409,6 +411,7 @@ impl Track {
             pan: 0.0,
             muted: false,
             solo: false,
+            monitor: false,
             blocks: Vec::new(),
             effects: Vec::new(),
             color_index: None,

@@ -141,6 +141,8 @@ pub struct TrackView {
     pub pan: f32,
     pub muted: bool,
     pub solo: bool,
+    #[serde(default)]
+    pub monitor: bool,
     /// Smoothed meter level.
     pub level: f32,
     /// Held peak level.
@@ -345,6 +347,7 @@ mod tests {
             pan: 0.0,
             muted: false,
             solo: false,
+            monitor: false,
             level: 0.5,
             peak: 0.5,
             blocks,
