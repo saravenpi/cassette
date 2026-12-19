@@ -3,31 +3,32 @@
     "filet": {
       "inputs": {
         "nixpkgs": [
+          "studio",
           "nixpkgs"
         ]
       },
       "locked": {
-        "lastModified": 1797241458,
-        "narHash": "sha256-lMu7ROCU/zPv20Bj2b9eMHkgQZYoM8MW+efm/iibGwk=",
-        "ref": "refs/tags/v1.5.0",
-        "rev": "7773968ba6f3b575809595836a876cb20823f4c7",
-        "revCount": 237,
+        "lastModified": 1797521201,
+        "narHash": "sha256-+kPQMCMWDf/p/f5XTf6u1vhm9mDonFd/NQMgOO+PssY=",
+        "ref": "refs/tags/v1.6.0",
+        "rev": "ae5dc1e47694baf2f187902bedbfcc3acfb51527",
+        "revCount": 240,
         "type": "git",
         "url": "https://forge.facile.studio/FacileStudio/filet"
       },
       "original": {
-        "ref": "refs/tags/v1.5.0",
+        "ref": "refs/tags/v1.6.0",
         "type": "git",
         "url": "https://forge.facile.studio/FacileStudio/filet"
       }
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1796840808,
-        "narHash": "sha256-CiN1yJeCXmymj87irCF6TEvUCqZU7dRwN0C91bQ5t/Y=",
+        "lastModified": 1797333387,
+        "narHash": "sha256-9v7b6pvlx1WyNgmmyRbquy/NZUev21epOQBK3x6jFUM=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "a349d4b3ce421fa2a68b233bf13609665ebf0884",
+        "rev": "0e38b80e89954d74990f056730ca713b6d95cdd6",
         "type": "github"
       },
       "original": {
@@ -39,8 +40,27 @@
     },
     "root": {
       "inputs": {
+        "studio": "studio"
+      }
+    },
+    "studio": {
+      "inputs": {
         "filet": "filet",
         "nixpkgs": "nixpkgs"
+      },
+      "locked": {
+        "lastModified": 1797694433,
+        "narHash": "sha256-S+prTb+rsrqpDZdG+2dvzZZSCmJeR+PlMM+I68AHNBg=",
+        "ref": "refs/tags/v0.9.0",
+        "rev": "5d09fed84c4dcb18b1e66c2247b6220b84446b6e",
+        "revCount": 35,
+        "type": "git",
+        "url": "https://forge.facile.studio/FacileStudio/studio.nix"
+      },
+      "original": {
+        "ref": "refs/tags/v0.9.0",
+        "type": "git",
+        "url": "https://forge.facile.studio/FacileStudio/studio.nix"
       }
     }
   },

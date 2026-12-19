@@ -1,0 +1,44 @@
+# Builds the Nix OCI images and pushes them to the forge registry.
+# Runs on main so :latest moves and Podman auto-update redeploys, and on version
+# tags for pinned releases. Set the repository secrets FORGE_REGISTRY_USER and
+# FORGE_REGISTRY_TOKEN.
+name: images
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Nix
+        env:
+          NIX_INSTALLER: https://releases.nixos.org/nix/nix-2.36.0/install
+          NIX_INSTALLER_SHA256: 8388dfd4d3c3a0c2dc79f764d453eafcc244255f47c93c1958f4775af22f0353
+        run: |
+          mkdir -p -m 0755 /nix /etc/nix
+          printf '%s\n' 'build-users-group =' 'sandbox = relaxed' 'experimental-features = nix-command flakes' > /etc/nix/nix.conf
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/install-nix" "$NIX_INSTALLER"
+          echo "$NIX_INSTALLER_SHA256  $RUNNER_TEMP/install-nix" | sha256sum --check
+          USER="$(id -un)" sh "$RUNNER_TEMP/install-nix" --no-daemon --no-channel-add --no-modify-profile
+          echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
+
+      - name: Push images
+        env:
+          REGISTRY_USER: ${{ secrets.FORGE_REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.FORGE_REGISTRY_TOKEN }}
+        run: nix run .#image-push
