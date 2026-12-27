@@ -1,7 +1,7 @@
 {
   description = "Cassette, a desktop DAW with a Rust audio engine and SvelteKit + Tauri frontend";
 
-  inputs.studio.url = "git+https://forge.facile.studio/FacileStudio/studio.nix?ref=refs/tags/v0.9.0";
+  inputs.studio.url = "git+https://forge.facile.studio/FacileStudio/studio.nix?ref=refs/tags/v0.12.1";
 
   outputs =
     { studio, ... }:

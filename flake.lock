@@ -49,16 +49,16 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1797694433,
-        "narHash": "sha256-S+prTb+rsrqpDZdG+2dvzZZSCmJeR+PlMM+I68AHNBg=",
-        "ref": "refs/tags/v0.9.0",
-        "rev": "5d09fed84c4dcb18b1e66c2247b6220b84446b6e",
-        "revCount": 35,
+        "lastModified": 1798366978,
+        "narHash": "sha256-lAwF0w+qrIlDmSoE3pC8Rm47C71q6QALXgNQcZHTJiM=",
+        "ref": "refs/tags/v0.12.1",
+        "rev": "d2762618326937822e4e1aa9871bddab57b73070",
+        "revCount": 48,
         "type": "git",
         "url": "https://forge.facile.studio/FacileStudio/studio.nix"
       },
       "original": {
-        "ref": "refs/tags/v0.9.0",
+        "ref": "refs/tags/v0.12.1",
         "type": "git",
         "url": "https://forge.facile.studio/FacileStudio/studio.nix"
       }
