@@ -724,3 +724,21 @@ Loop points, frame-accurate note starts, and a review pass over v0.9.0.
 - Eliminated timeline drag lag and snap-back jitter by caching lane bounds at drag start, switching block positioning to GPU-composited `translate3d`, deferring drag commits cleanly to release, and fixing warped audio trim/waveform window drift in both `Block` and `AudioClipView`.
 - Fixed Utility Left/Right channel mode leaking inverted side signal at Width > 100% and fixed broken log scaling on Bass Mono frequency.
 - Upgraded `AudioClipView` to 60fps interpolated playhead and live `scope()` spectrum playback, themed `EqEightView` by track color with dotted-line grids, and fixed undefined CSS tokens in `FilterView`, `SaturatorView`, and `LimiterView`.
+
+## [0.29.0] - 2027-01-01
+
+### Added
+
+- Pitch Shifter effect: shifts pitch by up to 24 semitones either way without changing speed, with fine tuning in cents, formant shift, formant preservation and a latency-aligned dry/wet mix.
+- Delay has a `Ping-Pong` switch. New Delays start in plain stereo. Delays in existing projects keep the ping-pong sound they were saved with.
+- Cassette asks before you quit with unsaved changes, with Save & Quit, Don't Save and Cancel. On macOS this covers `Cmd+Q`, the app menu's Quit and closing the window.
+
+### Fixed
+
+- Save and Save As now include knob moves still on their way to the engine.
+- Automation lanes show effect percentages such as Mix correctly instead of as 0% or 1%.
+- Chains with several delay-based effects keep running until the combined tail has finished.
+
+### Known limits
+
+- Quitting from the macOS Dock, logging out, and the updater's "Restart now" do not ask about unsaved changes yet. Save first.
