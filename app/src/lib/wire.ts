@@ -64,7 +64,8 @@ export type EffectKind =
 	| 'autoPan'
 	| 'bitCrusher'
 	| 'utility'
-	| 'limiter';
+	| 'limiter'
+	| 'pitchShifter';
 
 export type ParamUnit =
 	| 'decibels'
@@ -73,7 +74,9 @@ export type ParamUnit =
 	| 'beats'
 	| 'ratio'
 	| 'percent'
-	| 'choice';
+	| 'choice'
+	| 'semitones'
+	| 'cents';
 
 /** One effect in a track's chain; `params` follows its kind's spec. */
 export interface EffectView {

@@ -25,9 +25,10 @@ export const EFFECT_BLURBS: Record<EffectKind, string> = {
 	chorus: 'Detuned copies that thicken and widen.',
 	phaser: 'Sweeping notches for a swirling tone.',
 	autoPan: 'Tempo-synced panning or tremolo.',
-	delay: 'Tempo-synced echoes with feedback.',
+	delay: 'Tempo-synced stereo or ping-pong echoes with feedback.',
 	reverb: 'A Freeverb room with size and damping.',
-	bitCrusher: 'Lower the bit depth and sample rate for grit.'
+	bitCrusher: 'Lower the bit depth and sample rate for grit.',
+	pitchShifter: 'Shift pitch and formants without changing speed.'
 };
 
 /** The most parameters one effect has, so a queue key never collides. */

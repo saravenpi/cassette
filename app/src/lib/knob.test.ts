@@ -34,6 +34,8 @@ const GAIN = spec('decibels', -24, 12);
 const CUTOFF = spec('hertz', 20, 20000, true);
 const TIME = spec('beats', 0.125, 2);
 const TYPE = spec('choice', 0, 2, false, ['Low-pass', 'High-pass', 'Band-pass']);
+const PITCH = spec('semitones', -24, 24);
+const FINE = spec('cents', -50, 50);
 
 describe('normal position', () => {
 	test('maps a linear range onto 0..1 and back', () => {
@@ -99,6 +101,31 @@ describe('drag and steps', () => {
 		expect(stepParam(0.75, TIME, 1)).toBe(0.8125);
 		expect(stepParam(0.75, TIME, -1, 'big')).toBe(0.5);
 	});
+
+	test('snaps semitone and cent drags and passes fine values through', () => {
+		expect(clampParam(1.4, PITCH)).toBe(1.4);
+		expect(clampParam(-12.25, FINE)).toBe(-12.25);
+		expect(dragParam(0, PITCH, -20)).toBe(5);
+		expect(dragParam(0, PITCH, -10)).toBe(2);
+		expect(dragParam(0, PITCH, -10, true)).toBe(0.2);
+		expect(dragParam(0, FINE, -20)).toBe(10);
+		expect(dragParam(0, FINE, -11)).toBe(6);
+		expect(dragParam(0, FINE, -10, true)).toBe(0.5);
+		expect(dragParam(-0.1, PITCH, -0.4)).toBe(0);
+	});
+
+	test('steps semitones and cents by fine, normal and big increments', () => {
+		expect(stepParam(0, PITCH, 1, 'fine')).toBe(0.1);
+		expect(stepParam(0.2, PITCH, 1, 'fine')).toBe(0.3);
+		expect(stepParam(0, PITCH, 1)).toBe(1);
+		expect(stepParam(0, PITCH, 1, 'big')).toBe(12);
+		expect(stepParam(20, PITCH, 1, 'big')).toBe(24);
+		expect(stepParam(-0.1, PITCH, 1, 'fine')).toBe(0);
+		expect(stepParam(0, FINE, 1, 'fine')).toBe(0.1);
+		expect(stepParam(0, FINE, 1)).toBe(1);
+		expect(stepParam(0, FINE, -1, 'big')).toBe(-10);
+		expect(stepParam(-48, FINE, -1, 'big')).toBe(-50);
+	});
 });
 
 describe('formatParam', () => {
@@ -146,5 +173,34 @@ describe('formatParam', () => {
 		expect(speakParam(1.5, TIME)).toBe('1 1/2 beats');
 		expect(speakParam(1, TIME)).toBe('1 beat');
 		expect(speakParam(3, GAIN)).toBe('+3.0 dB');
+	});
+
+	test('spells out semitones and cents for a screen reader', () => {
+		expect(speakParam(12, PITCH)).toBe('+12 semitones');
+		expect(speakParam(1, PITCH)).toBe('+1 semitone');
+		expect(speakParam(-1, PITCH)).toBe('-1 semitone');
+		expect(speakParam(1.5, PITCH)).toBe('+1.5 semitones');
+		expect(speakParam(0, PITCH)).toBe('0 semitones');
+		expect(speakParam(-0.02, PITCH)).toBe('0 semitones');
+		expect(speakParam(-25, FINE)).toBe('-25 cents');
+		expect(speakParam(1, FINE)).toBe('+1 cent');
+		expect(speakParam(-1, FINE)).toBe('-1 cent');
+		expect(speakParam(0.5, FINE)).toBe('+0.5 cents');
+		expect(speakParam(0, FINE)).toBe('0 cents');
+	});
+
+	test('formats semitones and cents with signs and trimmed decimals', () => {
+		expect(formatParam(12, PITCH)).toBe('+12 st');
+		expect(formatParam(-5, PITCH)).toBe('-5 st');
+		expect(formatParam(1.5, PITCH)).toBe('+1.5 st');
+		expect(formatParam(0, PITCH)).toBe('0 st');
+		expect(formatParam(-0.02, PITCH)).toBe('0 st');
+		expect(formatParam(-0, PITCH)).toBe('0 st');
+		expect(formatParam(25, FINE)).toBe('+25 ct');
+		expect(formatParam(-10, FINE)).toBe('-10 ct');
+		expect(formatParam(0.5, FINE)).toBe('+0.5 ct');
+		expect(formatParam(0, FINE)).toBe('0 ct');
+		expect(formatParam(-0.04, FINE)).toBe('0 ct');
+		expect(formatParam(-0, FINE)).toBe('0 ct');
 	});
 });

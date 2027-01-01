@@ -23,6 +23,7 @@ pub enum EffectKind {
     BitCrusher,
     Utility,
     Limiter,
+    PitchShifter,
 }
 
 /// How a parameter's number reads in the interface.
@@ -35,6 +36,8 @@ pub enum ParamUnit {
     Beats,
     Ratio,
     Percent,
+    Semitones,
+    Cents,
     /// An index into [`ParamSpec::choices`].
     Choice,
 }
@@ -183,10 +186,19 @@ const COMPRESSOR: [ParamSpec; 5] = [
     param("Makeup", 0.0, 24.0, 0.0, ParamUnit::Decibels, false),
 ];
 
-const DELAY: [ParamSpec; 3] = [
+const DELAY: [ParamSpec; 4] = [
     param("Time", 0.125, 2.0, 0.75, ParamUnit::Beats, false),
     param("Feedback", 0.0, 0.95, 0.4, ParamUnit::Percent, false),
     param("Mix", 0.0, 1.0, 0.3, ParamUnit::Percent, false),
+    ParamSpec {
+        name: "Ping-Pong",
+        min: 0.0,
+        max: 1.0,
+        default: 0.0,
+        unit: ParamUnit::Choice,
+        log: false,
+        choices: &["Off", "On"],
+    },
 ];
 
 const REVERB: [ParamSpec; 3] = [
@@ -415,9 +427,25 @@ const LIMITER: [ParamSpec; 3] = [
     ),
 ];
 
+const PITCH_SHIFTER: [ParamSpec; 5] = [
+    param("Pitch", -24.0, 24.0, 0.0, ParamUnit::Semitones, false),
+    param("Fine", -50.0, 50.0, 0.0, ParamUnit::Cents, false),
+    param("Formant", -12.0, 12.0, 0.0, ParamUnit::Semitones, false),
+    ParamSpec {
+        name: "Preserve",
+        min: 0.0,
+        max: 1.0,
+        default: 1.0,
+        unit: ParamUnit::Choice,
+        log: false,
+        choices: &["Off", "On"],
+    },
+    param("Mix", 0.0, 1.0, 1.0, ParamUnit::Percent, false),
+];
+
 impl EffectKind {
     /// Every kind, in the order the effect browser lists them.
-    pub const ALL: [EffectKind; 13] = [
+    pub const ALL: [EffectKind; 14] = [
         EffectKind::Eq,
         EffectKind::EqEight,
         EffectKind::Filter,
@@ -431,6 +459,7 @@ impl EffectKind {
         EffectKind::Delay,
         EffectKind::Reverb,
         EffectKind::BitCrusher,
+        EffectKind::PitchShifter,
     ];
 
     /// Name shown on the device's title bar.
@@ -449,6 +478,7 @@ impl EffectKind {
             EffectKind::BitCrusher => "Redux",
             EffectKind::Utility => "Utility",
             EffectKind::Limiter => "Limiter",
+            EffectKind::PitchShifter => "Pitch Shifter",
         }
     }
 
@@ -468,6 +498,7 @@ impl EffectKind {
             EffectKind::BitCrusher => &BIT_CRUSHER,
             EffectKind::Utility => &UTILITY,
             EffectKind::Limiter => &LIMITER,
+            EffectKind::PitchShifter => &PITCH_SHIFTER,
         }
     }
 
@@ -480,7 +511,11 @@ impl EffectKind {
     pub const fn has_tail(self) -> bool {
         matches!(
             self,
-            EffectKind::Delay | EffectKind::Reverb | EffectKind::Chorus | EffectKind::Phaser
+            EffectKind::Delay
+                | EffectKind::Reverb
+                | EffectKind::Chorus
+                | EffectKind::Phaser
+                | EffectKind::PitchShifter
         )
     }
 }
@@ -524,6 +559,13 @@ impl Serialize for Effect {
     }
 }
 
+/// Whether a stored Delay is older than its Ping-Pong switch, when every Delay
+/// was a ping-pong. Such projects hold 3 parameters, or 5 zero-padded slots
+/// when saved before v0.17.0.
+fn predates_ping_pong(stored: usize) -> bool {
+    stored < 4 || stored == 5
+}
+
 impl<'de> Deserialize<'de> for Effect {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -533,6 +575,9 @@ impl<'de> Deserialize<'de> for Effect {
         let mut params = [0.0; MAX_PARAMS];
         for (slot, &val) in params.iter_mut().zip(&wire.params) {
             *slot = val;
+        }
+        if wire.kind == EffectKind::Delay && predates_ping_pong(wire.params.len()) {
+            params[3] = 1.0;
         }
         Ok(Self {
             id: wire.id,
@@ -672,5 +717,25 @@ mod tests {
         assert_eq!(legacy.params[1], 2.0);
         assert_eq!(legacy.params[2], 0.0);
         assert_eq!(legacy.params[31], 0.0);
+    }
+
+    #[test]
+    fn a_delay_saved_before_the_switch_loads_as_ping_pong() {
+        for stored in ["[0.5,0.4,0.3]", "[0.5,0.4,0.3,0.0,0.0]"] {
+            let json = format!(r#"{{"id":1,"kind":"delay","enabled":true,"params":{stored}}}"#);
+            let delay: Effect = serde_json::from_str(&json).expect("legacy parses");
+            assert_eq!(delay.params[..5], [0.5, 0.4, 0.3, 1.0, 0.0], "{stored}");
+        }
+    }
+
+    #[test]
+    fn a_delay_keeps_its_ping_pong_switch_through_a_save() {
+        for switch in [0.0, 1.0] {
+            let mut delay = Effect::new(EffectKind::Delay);
+            delay.params[3] = switch;
+            let json = serde_json::to_string(&delay).expect("serialization works");
+            let restored: Effect = serde_json::from_str(&json).expect("deserialization works");
+            assert_eq!(restored, delay);
+        }
     }
 }

@@ -92,4 +92,72 @@ describe('automation helpers', () => {
 		expect(formatAutomationValue(options[2], 0)).toBe('20 Hz');
 		expect(formatAutomationValue(options[2], 1)).toBe('20.00 kHz');
 	});
+
+	test('formats effect percents from 0..1 and synth percents from 0..100', () => {
+		const mixOption = {
+			key: 'effect:0:4',
+			label: 'Pitch Shifter: Mix',
+			target: { effectParam: { effectIndex: 0, paramIndex: 4 } },
+			defaultValue: 1,
+			spec: {
+				name: 'Mix',
+				min: 0,
+				max: 1,
+				default: 1,
+				unit: 'percent' as const,
+				log: false,
+				choices: []
+			}
+		};
+		expect(formatAutomationValue(mixOption, 0.3)).toBe('30%');
+		const resonanceOption = {
+			...mixOption,
+			target: { synthParam: { param: 'resonance' as const } },
+			spec: { ...mixOption.spec, max: 100 }
+		};
+		expect(formatAutomationValue(resonanceOption, 0.3)).toBe('30%');
+	});
+
+	test('formats semitones and cents with signs and no negative zero', () => {
+		const pitchOption = {
+			key: 'effect:0:0',
+			label: 'Pitch Shifter: Pitch',
+			target: { effectParam: { effectIndex: 0, paramIndex: 0 } },
+			defaultValue: 0.5,
+			spec: {
+				name: 'Pitch',
+				min: -24,
+				max: 24,
+				default: 0,
+				unit: 'semitones' as const,
+				log: false,
+				choices: []
+			}
+		};
+		const fineOption = {
+			key: 'effect:0:1',
+			label: 'Pitch Shifter: Fine',
+			target: { effectParam: { effectIndex: 0, paramIndex: 1 } },
+			defaultValue: 0.5,
+			spec: {
+				name: 'Fine',
+				min: -50,
+				max: 50,
+				default: 0,
+				unit: 'cents' as const,
+				log: false,
+				choices: []
+			}
+		};
+		expect(formatAutomationValue(pitchOption, 0.75)).toBe('+12 st');
+		expect(formatAutomationValue(pitchOption, 0)).toBe('-24 st');
+		expect(formatAutomationValue(pitchOption, 0.53125)).toBe('+1.5 st');
+		expect(formatAutomationValue(pitchOption, 0.5)).toBe('0 st');
+		expect(formatAutomationValue(pitchOption, 0.4995)).toBe('0 st');
+		expect(formatAutomationValue(fineOption, 0.75)).toBe('+25 ct');
+		expect(formatAutomationValue(fineOption, 0.4)).toBe('-10 ct');
+		expect(formatAutomationValue(fineOption, 0.505)).toBe('+0.5 ct');
+		expect(formatAutomationValue(fineOption, 0.5)).toBe('0 ct');
+		expect(formatAutomationValue(fineOption, 0.4996)).toBe('0 ct');
+	});
 });

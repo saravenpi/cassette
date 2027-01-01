@@ -60,7 +60,12 @@ export function fromNormal(position: number, spec: DialSpec): number {
 /** The value a drag reaches: up raises it, and `DRAG_RANGE_PX` covers the range. */
 export function dragParam(startValue: number, spec: DialSpec, dyPx: number, fine = false): number {
 	const scale = fine ? FINE_FACTOR : 1;
-	return fromNormal(toNormal(startValue, spec) - (dyPx / DRAG_RANGE_PX) * scale, spec);
+	const raw = fromNormal(toNormal(startValue, spec) - (dyPx / DRAG_RANGE_PX) * scale, spec);
+	if (spec.unit === 'semitones' || spec.unit === 'cents') {
+		const snapped = fine ? Math.round(raw * 10) / 10 : Math.round(raw);
+		return clampParam(snapped === 0 ? 0 : snapped, spec);
+	}
+	return raw;
 }
 
 /**
@@ -74,12 +79,23 @@ export function stepParam(value: number, spec: DialSpec, direction: number, size
 		const cells = size === 'big' ? 4 : 1;
 		return clampParam(value + sign * cells * BEAT_GRID, spec);
 	}
+	if (spec.unit === 'semitones' || spec.unit === 'cents') {
+		const delta = size === 'fine' ? 0.1 : size === 'big' ? (spec.unit === 'semitones' ? 12 : 10) : 1;
+		const next = Math.round((value + sign * delta) * 10) / 10;
+		return clampParam(next === 0 ? 0 : next, spec);
+	}
 	const amount = size === 'fine' ? FINE_STEP : size === 'big' ? BIG_STEP : STEP;
 	return fromNormal(toNormal(value, spec) + sign * amount, spec);
 }
 
 function trim(text: string): string {
 	return text.includes('.') ? text.replace(/\.?0+$/, '') : text;
+}
+
+/** A value to one decimal, with a plus sign when positive and no trailing or negative zero. */
+export function signedText(value: number): string {
+	const rounded = Math.round(value * 10) / 10;
+	return `${rounded > 0 ? '+' : ''}${trim(rounded.toFixed(1))}`;
 }
 
 function gcd(a: number, b: number): number {
@@ -122,14 +138,23 @@ export function formatParam(value: number, spec: DialSpec): string {
 			return `${Math.round(value * 100)}%`;
 		case 'choice':
 			return spec.choices[Math.round(value)] ?? '';
+		case 'semitones':
+			return `${signedText(value)} st`;
+		case 'cents':
+			return `${signedText(value)} ct`;
 	}
 }
 
-/** What a screen reader says for a value: `formatParam`, with a fraction's unit spelled out. */
+/** What a screen reader says for a value: `formatParam`, with abbreviated units spelled out. */
 export function speakParam(value: number, spec: DialSpec): string {
 	const text = formatParam(value, spec);
 	if (spec.unit === 'beats' && !text.endsWith('beat') && !text.endsWith('beats')) {
 		return `${text} ${value <= 1 ? 'beat' : 'beats'}`;
+	}
+	if (spec.unit === 'semitones' || spec.unit === 'cents') {
+		const amount = signedText(value);
+		const noun = spec.unit === 'semitones' ? 'semitone' : 'cent';
+		return `${amount} ${noun}${amount === '+1' || amount === '-1' ? '' : 's'}`;
 	}
 	return text;
 }

@@ -17,6 +17,7 @@ const SMOOTH_SECONDS: f32 = 0.01;
 const GLIDE_SECONDS: f32 = 0.05;
 const TAIL_HOLD_SECONDS: f32 = 0.1;
 const DELAY_SECONDS: f32 = 4.0;
+const PITCH_CHUNK_FRAMES: usize = 128;
 const DEFAULT_BPM: f32 = 120.0;
 const REFERENCE_RATE: f32 = 44_100.0;
 const COMB_TUNINGS: [usize; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617];
@@ -39,6 +40,11 @@ fn db_to_gain(db: f32) -> f32 {
 
 fn flush(x: f32) -> f32 {
     if x.abs() < DENORMAL { 0.0 } else { x }
+}
+
+/// `x`, or silence when it is not finite, so it cannot poison a spectral state.
+fn finite_or_zero(x: f32) -> f32 {
+    if x.is_finite() { x } else { 0.0 }
 }
 
 fn smoothing(seconds: f32, sample_rate: f32) -> f32 {
@@ -118,6 +124,14 @@ impl Smoothed {
 
     fn next(&mut self, k: f32) -> f32 {
         self.value += (self.target - self.value) * k;
+        self.value
+    }
+
+    /// Like [`Self::next`], but lands exactly on a zero target once it is close.
+    fn next_settling(&mut self, k: f32) -> f32 {
+        if self.next(k).abs() <= 1e-4 && self.target == 0.0 {
+            self.value = 0.0;
+        }
         self.value
     }
 }
@@ -515,7 +529,7 @@ fn read_behind(buffer: &[f32], write: usize, delay: f32) -> f32 {
     a + (b - a) * frac
 }
 
-/// Delay: a tempo-synced ping-pong echo with a gliding time.
+/// Delay: a tempo-synced stereo or ping-pong echo with a gliding time.
 pub struct Delay {
     left: Box<[f32]>,
     right: Box<[f32]>,
@@ -524,6 +538,7 @@ pub struct Delay {
     time: Smoothed,
     feedback: Smoothed,
     mix: Smoothed,
+    ping_pong: Smoothed,
     glide: f32,
 }
 
@@ -538,6 +553,7 @@ impl Delay {
             time: Smoothed::at(1.0),
             feedback: Smoothed::at(0.0),
             mix: Smoothed::at(0.0),
+            ping_pong: Smoothed::at(0.0),
             glide: smoothing(GLIDE_SECONDS, sample_rate),
         }
     }
@@ -546,6 +562,8 @@ impl Delay {
         self.beats = param(effect, 0);
         self.feedback.set(param(effect, 1));
         self.mix.set(param(effect, 2));
+        self.ping_pong
+            .set(if param(effect, 3) >= 0.5 { 1.0 } else { 0.0 });
         self.retime(frames_per_beat);
     }
 
@@ -565,6 +583,7 @@ impl Delay {
         self.time.snap();
         self.feedback.snap();
         self.mix.snap();
+        self.ping_pong.snap();
     }
 
     fn process(&mut self, l: f32, r: f32, k: f32) -> (f32, f32) {
@@ -573,11 +592,16 @@ impl Delay {
         let mix = self.mix.next(k);
         let echo_l = read_behind(&self.left, self.write, time);
         let echo_r = read_behind(&self.right, self.write, time);
+        let pp = self.ping_pong.next(k);
+        let stereo_l = l + echo_l * feedback;
+        let stereo_r = r + echo_r * feedback;
+        let pong_l = 0.5 * (l + r) + echo_r * feedback;
+        let pong_r = echo_l * feedback;
         if let Some(slot) = self.left.get_mut(self.write) {
-            *slot = flush(0.5 * (l + r) + echo_r * feedback);
+            *slot = flush(stereo_l + (pong_l - stereo_l) * pp);
         }
         if let Some(slot) = self.right.get_mut(self.write) {
-            *slot = flush(echo_l * feedback);
+            *slot = flush(stereo_r + (pong_r - stereo_r) * pp);
         }
         self.write += 1;
         if self.write >= self.left.len() {
@@ -1182,6 +1206,125 @@ impl Limiter {
     }
 }
 
+/// Stereo pitch shifter with formant control backed by Signalsmith Stretch.
+pub struct PitchShifter {
+    stretch: signalsmith_stretch::Stretch,
+    in_buf: Box<[f32]>,
+    out_buf: Box<[f32]>,
+    dry_l: Box<[f32]>,
+    dry_r: Box<[f32]>,
+    dry_write: usize,
+    dry_delay: usize,
+    pos: usize,
+    pitch: Smoothed,
+    formant: Smoothed,
+    preserve: bool,
+    mix: Smoothed,
+    wet_active: Smoothed,
+    chunk_k: f32,
+}
+
+impl PitchShifter {
+    fn new(sample_rate: f32) -> Self {
+        let sr = sample_rate.max(8_000.0);
+        let stretch = signalsmith_stretch::Stretch::preset_default(2, sr as u32);
+        let dry_delay = stretch.input_latency() + stretch.output_latency() + PITCH_CHUNK_FRAMES;
+        let dry_len = dry_delay + 4;
+        Self {
+            stretch,
+            in_buf: vec![0.0; PITCH_CHUNK_FRAMES * 2].into_boxed_slice(),
+            out_buf: vec![0.0; PITCH_CHUNK_FRAMES * 2].into_boxed_slice(),
+            dry_l: vec![0.0; dry_len].into_boxed_slice(),
+            dry_r: vec![0.0; dry_len].into_boxed_slice(),
+            dry_write: 0,
+            dry_delay,
+            pos: 0,
+            pitch: Smoothed::at(0.0),
+            formant: Smoothed::at(0.0),
+            preserve: true,
+            mix: Smoothed::at(1.0),
+            wet_active: Smoothed::at(0.0),
+            chunk_k: smoothing(SMOOTH_SECONDS, sr / PITCH_CHUNK_FRAMES as f32),
+        }
+    }
+
+    fn configure(&mut self, effect: &Effect) {
+        let total_pitch = (param(effect, 0) + param(effect, 1) / 100.0).clamp(-24.5, 24.5);
+        let formant = param(effect, 2).clamp(-12.0, 12.0);
+        let preserve = param(effect, 3) >= 0.5;
+        let mix = param(effect, 4);
+        let active = if total_pitch.abs() > 1e-4 || formant.abs() > 1e-4 {
+            1.0
+        } else {
+            0.0
+        };
+        self.pitch.set(total_pitch);
+        self.formant.set(formant);
+        self.preserve = preserve;
+        self.mix.set(mix);
+        self.wet_active.set(active);
+    }
+
+    fn reset(&mut self) {
+        self.stretch.reset();
+        self.in_buf.fill(0.0);
+        self.out_buf.fill(0.0);
+        self.dry_l.fill(0.0);
+        self.dry_r.fill(0.0);
+        self.dry_write = 0;
+        self.pos = 0;
+        self.pitch.snap();
+        self.formant.snap();
+        self.mix.snap();
+        self.wet_active.snap();
+    }
+
+    fn longest_frames(&self) -> f32 {
+        self.dry_delay as f32
+    }
+
+    /// Run the filled input chunk through the stretcher at the gliding settings.
+    fn shift_chunk(&mut self) {
+        let pitch = self.pitch.next_settling(self.chunk_k);
+        let formant = self.formant.next_settling(self.chunk_k);
+        self.stretch.set_transpose_factor_semitones(pitch, None);
+        self.stretch
+            .set_formant_factor_semitones(formant, self.preserve);
+        self.stretch.process(&self.in_buf, &mut self.out_buf);
+    }
+
+    fn process(&mut self, l: f32, r: f32, k: f32) -> (f32, f32) {
+        let len = self.dry_l.len();
+        let read = (self.dry_write + len - self.dry_delay) % len;
+        let delayed_l = self.dry_l[read];
+        let delayed_r = self.dry_r[read];
+        self.dry_l[self.dry_write] = l;
+        self.dry_r[self.dry_write] = r;
+        self.dry_write += 1;
+        if self.dry_write >= len {
+            self.dry_write = 0;
+        }
+
+        let base = self.pos * 2;
+        let wet_l = flush(self.out_buf[base]);
+        let wet_r = flush(self.out_buf[base + 1]);
+        self.in_buf[base] = finite_or_zero(l);
+        self.in_buf[base + 1] = finite_or_zero(r);
+        self.pos += 1;
+
+        if self.pos == PITCH_CHUNK_FRAMES {
+            self.shift_chunk();
+            self.pos = 0;
+        }
+
+        let eff_mix = self.mix.next(k) * self.wet_active.next(k);
+        (
+            delayed_l + (wet_l - delayed_l) * eff_mix,
+            delayed_r + (wet_r - delayed_r) * eff_mix,
+        )
+    }
+}
+
 /// An allocated instance of one insert effect.
 #[allow(clippy::large_enum_variant)]
 pub enum EffectInstance {
@@ -1198,6 +1341,7 @@ pub enum EffectInstance {
     BitCrusher(BitCrusher),
     Utility(Utility),
     Limiter(Limiter),
+    PitchShifter(PitchShifter),
 }
 
 impl EffectInstance {
@@ -1230,6 +1374,7 @@ impl EffectInstance {
             EffectKind::BitCrusher => Self::BitCrusher(BitCrusher::new()),
             EffectKind::Utility => Self::Utility(Utility::new(sample_rate)),
             EffectKind::Limiter => Self::Limiter(Limiter::new(sample_rate)),
+            EffectKind::PitchShifter => Self::PitchShifter(PitchShifter::new(sample_rate)),
         }
     }
 
@@ -1249,6 +1394,7 @@ impl EffectInstance {
             Self::BitCrusher(_) => EffectKind::BitCrusher,
             Self::Utility(_) => EffectKind::Utility,
             Self::Limiter(_) => EffectKind::Limiter,
+            Self::PitchShifter(_) => EffectKind::PitchShifter,
         }
     }
 
@@ -1268,6 +1414,7 @@ impl EffectInstance {
             Self::BitCrusher(bc) => bc.configure(effect),
             Self::Utility(u) => u.configure(effect, sample_rate),
             Self::Limiter(lim) => lim.configure(effect, sample_rate),
+            Self::PitchShifter(ps) => ps.configure(effect),
         }
     }
 
@@ -1287,6 +1434,7 @@ impl EffectInstance {
             Self::BitCrusher(bc) => bc.reset(),
             Self::Utility(u) => u.reset(),
             Self::Limiter(lim) => lim.reset(),
+            Self::PitchShifter(ps) => ps.reset(),
         }
     }
 
@@ -1312,6 +1460,7 @@ impl EffectInstance {
             Self::BitCrusher(bc) => bc.process(l, r, k),
             Self::Utility(u) => u.process(l, r, k),
             Self::Limiter(lim) => lim.process(l, r, k),
+            Self::PitchShifter(ps) => ps.process(l, r, k),
         }
     }
 
@@ -1322,6 +1471,7 @@ impl EffectInstance {
             Self::Reverb(r) => r.longest_frames(),
             Self::Chorus(ch) => ch.longest_frames(),
             Self::Phaser(p) => p.longest_frames(),
+            Self::PitchShifter(ps) => ps.longest_frames(),
             _ => 0.0,
         }
     }
@@ -1569,17 +1719,19 @@ impl TrackEffects {
         self.quiet < self.hold
     }
 
+    /// Size the silence that ends a tail. Delays in series add up, so the hold
+    /// covers their sum.
     fn update_hold(&mut self) {
-        let mut max_echo = 0.0f32;
+        let mut echo = 0.0f32;
         let mut any_tail = false;
         for slot in self.slots[..self.len].iter().flatten() {
             if slot.effect.enabled && slot.instance.has_tail() {
                 any_tail = true;
-                max_echo = max_echo.max(slot.instance.longest_frames());
+                echo += slot.instance.longest_frames();
             }
         }
         self.hold = if any_tail {
-            (self.sample_rate * TAIL_HOLD_SECONDS + max_echo) as u32
+            (self.sample_rate * TAIL_HOLD_SECONDS + echo) as u32
         } else {
             0
         };
@@ -1738,7 +1890,7 @@ mod tests {
 
     #[test]
     fn the_delay_ping_pongs_to_the_right() {
-        let mut fx = with(&[effect(EffectKind::Delay, &[0.5, 0.5, 1.0])]);
+        let mut fx = with(&[effect(EffectKind::Delay, &[0.5, 0.5, 1.0, 1.0])]);
         let step = (0.5 * SR * 60.0 / DEFAULT_BPM) as usize;
         let mut right = vec![0.0f32; 3 * step];
         for (frame, out) in right.iter_mut().enumerate() {
@@ -1747,6 +1899,31 @@ mod tests {
         }
         assert_eq!(right[step], 0.0, "the first echo is on the left");
         assert!(right[2 * step] > 0.4, "the second echo is on the right");
+    }
+
+    #[test]
+    fn the_delay_defaults_to_classic_stereo_without_panning() {
+        let mut centered = with(&[effect(EffectKind::Delay, &[0.5, 0.5, 1.0])]);
+        let step = (0.5 * SR * 60.0 / DEFAULT_BPM) as usize;
+        let mut out_centered = vec![(0.0f32, 0.0f32); 3 * step];
+        for (frame, slot) in out_centered.iter_mut().enumerate() {
+            let x = if frame == 0 { 1.0 } else { 0.0 };
+            *slot = centered.process(x, x);
+        }
+        assert!((out_centered[step].0 - 1.0).abs() < 1e-4);
+        assert_eq!(out_centered[step].0, out_centered[step].1);
+        assert!((out_centered[2 * step].0 - 0.5).abs() < 1e-3);
+        assert_eq!(out_centered[2 * step].0, out_centered[2 * step].1);
+
+        let mut left_only = with(&[effect(EffectKind::Delay, &[0.5, 0.5, 1.0])]);
+        let mut out_left = vec![(0.0f32, 0.0f32); 3 * step];
+        for (frame, slot) in out_left.iter_mut().enumerate() {
+            let x = if frame == 0 { 1.0 } else { 0.0 };
+            *slot = left_only.process(x, 0.0);
+        }
+        assert!((out_left[step].0 - 1.0).abs() < 1e-4);
+        assert!((out_left[2 * step].0 - 0.5).abs() < 1e-3);
+        assert!(out_left.iter().all(|(_, r)| *r == 0.0));
     }
 
     #[test]
@@ -2158,5 +2335,253 @@ mod tests {
             assert!(l.abs() <= ceil + 1e-5, "{l} > {ceil}");
             assert!(r.abs() <= ceil + 1e-5, "{r} > {ceil}");
         }
+    }
+
+    fn estimate_frequency(samples: &[f32]) -> f32 {
+        let mut crossings = 0usize;
+        for pair in samples.windows(2) {
+            if pair[0] <= 0.0 && pair[1] > 0.0 {
+                crossings += 1;
+            }
+        }
+        crossings as f32 * SR / samples.len() as f32
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        let sum: f32 = samples.iter().map(|s| s * s).sum();
+        (sum / samples.len().max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn pitch_shifter_shifts_octave_up_without_speeding_up() {
+        let shifter = effect(EffectKind::PitchShifter, &[12.0, 0.0, 0.0, 0.0, 1.0]);
+        let mut fx = with(&[shifter]);
+        let total = (SR * 1.5) as usize;
+        let mut out = Vec::with_capacity(total);
+        for frame in 0..total {
+            let x = 0.5 * sine(440.0, frame);
+            let (l, r) = fx.process(x, x);
+            assert!(l.is_finite() && r.is_finite());
+            out.push(l);
+        }
+        let steady = &out[(SR * 0.4) as usize..];
+        let freq = estimate_frequency(steady);
+        assert!((freq - 880.0).abs() < 35.0, "expected ~880 Hz, got {freq}");
+        let early_rms = rms(&out[(SR * 0.4) as usize..(SR * 0.8) as usize]);
+        let late_rms = rms(&out[(SR * 1.0) as usize..(SR * 1.4) as usize]);
+        assert!(early_rms > 0.1, "early_rms={early_rms}");
+        assert!(
+            (late_rms - early_rms).abs() < early_rms * 0.35,
+            "early={early_rms} late={late_rms}"
+        );
+    }
+
+    #[test]
+    fn pitch_shifter_shifts_octave_down_without_slowing_down() {
+        let shifter = effect(EffectKind::PitchShifter, &[-12.0, 0.0, 0.0, 0.0, 1.0]);
+        let mut fx = with(&[shifter]);
+        let total = (SR * 1.5) as usize;
+        let mut out = Vec::with_capacity(total);
+        for frame in 0..total {
+            let x = 0.5 * sine(440.0, frame);
+            let (l, r) = fx.process(x, x);
+            assert!(l.is_finite() && r.is_finite());
+            out.push(l);
+        }
+        let steady = &out[(SR * 0.4) as usize..];
+        let freq = estimate_frequency(steady);
+        assert!((freq - 220.0).abs() < 15.0, "expected ~220 Hz, got {freq}");
+    }
+
+    fn pitch_latency(fx: &TrackEffects) -> usize {
+        match fx.slots[0].as_ref().unwrap().instance.as_ref() {
+            EffectInstance::PitchShifter(ps) => ps.dry_delay,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_neutral_pitch_shifter_only_delays_by_its_latency() {
+        let mut fx = with(&[Effect::new(EffectKind::PitchShifter)]);
+        let delay = pitch_latency(&fx);
+        let mut impulse_at = None;
+        for frame in 0..(delay + 512) {
+            let x = if frame == 0 { 0.8 } else { 0.0 };
+            let (l, r) = fx.process(x, x);
+            assert!(l.is_finite() && r.is_finite());
+            if impulse_at.is_none() && l.abs() > 0.5 {
+                impulse_at = Some(frame);
+            }
+        }
+        assert_eq!(impulse_at, Some(delay));
+    }
+
+    #[test]
+    fn a_half_mixed_neutral_pitch_shifter_gives_one_peak() {
+        let mut fx = with(&[effect(EffectKind::PitchShifter, &[0.0, 0.0, 0.0, 1.0, 0.5])]);
+        let delay = pitch_latency(&fx);
+        let mut peaks = Vec::new();
+        for frame in 0..(delay * 2 + 512) {
+            let x = if frame == 0 { 0.8 } else { 0.0 };
+            let (l, _) = fx.process(x, x);
+            if l.abs() > 0.1 {
+                peaks.push(frame);
+            }
+        }
+        assert_eq!(peaks, vec![delay]);
+    }
+
+    #[test]
+    fn pitch_shifter_survives_non_finite_params() {
+        let mut fx = with(&[effect(EffectKind::PitchShifter, &[f32::NAN; MAX_PARAMS])]);
+        for frame in 0..2_048 {
+            let x = sine(440.0, frame);
+            let (l, r) = fx.process(x, x);
+            assert!(l.is_finite() && r.is_finite());
+        }
+    }
+
+    #[test]
+    fn pitch_shifter_recovers_from_a_non_finite_sample() {
+        let mut fx = with(&[effect(EffectKind::PitchShifter, &[12.0, 0.0, 3.0])]);
+        let mut late = Vec::new();
+        for frame in 0..SR as usize {
+            let x = if frame == 9_000 {
+                f32::NAN
+            } else {
+                0.5 * sine(440.0, frame)
+            };
+            let (l, _) = fx.process(x, x);
+            if frame > SR as usize / 2 {
+                late.push(l);
+            }
+        }
+        assert!(rms(&late) > 0.05, "rms {}", rms(&late));
+    }
+
+    #[test]
+    fn pitch_shifter_shifts_an_octave_at_96_khz() {
+        let rate = 96_000.0f32;
+        let mut fx = TrackEffects::new(rate);
+        fx.set_chain(&EffectChain::from_effects(&[effect(
+            EffectKind::PitchShifter,
+            &[12.0, 0.0, 0.0, 0.0, 1.0],
+        )]));
+        let out: Vec<f32> = (0..rate as usize)
+            .map(|frame| {
+                let x = 0.5 * sine(440.0 * SR / rate, frame);
+                fx.process(x, x).0
+            })
+            .collect();
+        let steady = &out[rate as usize / 2..];
+        let freq = estimate_frequency(steady) * rate / SR;
+        assert!((freq - 880.0).abs() < 35.0, "expected ~880 Hz, got {freq}");
+        assert!(rms(steady) > 0.1);
+    }
+
+    #[test]
+    fn pitch_shifters_in_series_ring_until_the_sound_emerges() {
+        let mut chain = [Effect::new(EffectKind::PitchShifter); 3];
+        for (id, shifter) in (1..).zip(&mut chain) {
+            shifter.id = id;
+        }
+        let mut fx = with(&chain);
+        let delay = pitch_latency(&fx) * chain.len();
+        fx.process(0.8, 0.8);
+        for frame in 1..delay {
+            fx.process(0.0, 0.0);
+            assert!(fx.is_ringing(), "the tail was cut at frame {frame}");
+        }
+        assert!(fx.process(0.0, 0.0).0 > 0.5);
+    }
+
+    fn rich(frame: usize) -> f32 {
+        0.25 * (sine(310.0, frame) + sine(773.0, frame) + sine(1_931.0, frame) + sine(97.0, frame))
+    }
+
+    #[test]
+    fn pitch_shifter_wet_path_is_aligned_with_the_dry_path() {
+        let total = SR as usize * 2;
+        let run = |params: &[f32]| {
+            let mut fx = with(&[effect(EffectKind::PitchShifter, params)]);
+            (0..total)
+                .map(|frame| {
+                    let x = rich(frame);
+                    fx.process(x, x).0
+                })
+                .collect::<Vec<f32>>()
+        };
+        let dry = run(&[0.0, 0.0, 0.0, 1.0, 1.0]);
+        let wet = run(&[0.0, 0.2, 0.0, 1.0, 1.0]);
+        let region = SR as usize..SR as usize + 8_192;
+        let corr = |lag: isize| -> f32 {
+            region
+                .clone()
+                .map(|i| dry[i] * wet[(i as isize + lag) as usize])
+                .sum()
+        };
+        let best = (-256isize..=256)
+            .max_by(|a, b| corr(*a).total_cmp(&corr(*b)))
+            .unwrap_or(0);
+        assert!(best.abs() <= 64, "wet is {best} frames off the dry path");
+    }
+
+    #[test]
+    fn pitch_shifter_keeps_the_stereo_channels_apart() {
+        let mut fx = with(&[effect(
+            EffectKind::PitchShifter,
+            &[12.0, 0.0, 0.0, 0.0, 1.0],
+        )]);
+        let total = SR as usize;
+        let mut left = Vec::with_capacity(total);
+        let mut right = Vec::with_capacity(total);
+        for frame in 0..total {
+            let (l, r) = fx.process(0.5 * sine(440.0, frame), 0.0);
+            left.push(l);
+            right.push(r);
+        }
+        let from = SR as usize / 2;
+        assert!(rms(&left[from..]) > 0.05);
+        assert!(rms(&right[from..]) < rms(&left[from..]) * 0.05);
+    }
+
+    #[test]
+    fn pitch_shifter_formant_and_preserve_stay_finite() {
+        for preserve in [0.0, 1.0] {
+            let mut fx = with(&[effect(
+                EffectKind::PitchShifter,
+                &[5.0, 10.0, 6.0, preserve, 1.0],
+            )]);
+            let mut energy = 0.0f32;
+            for frame in 0..SR as usize {
+                let (l, r) = fx.process(rich(frame), rich(frame));
+                assert!(l.is_finite() && r.is_finite());
+                if frame > SR as usize / 2 {
+                    energy += l * l;
+                }
+            }
+            assert!(energy > 1.0, "preserve={preserve} energy={energy}");
+        }
+    }
+
+    #[test]
+    fn delay_toggling_ping_pong_stays_continuous() {
+        let mut fx = with(&[effect(EffectKind::Delay, &[0.5, 0.5, 1.0, 0.0])]);
+        let toggled = effect(EffectKind::Delay, &[0.5, 0.5, 1.0, 1.0]);
+        let at_a_peak = SR as usize / 2 + 50;
+        let mut prev = (0.0f32, 0.0f32);
+        let mut worst = 0.0f32;
+        for frame in 0..SR as usize {
+            if frame == at_a_peak {
+                fx.set_chain(&EffectChain::from_effects(&[toggled]));
+            }
+            let x = 0.5 * sine(220.0, frame);
+            let out = fx.process(x, x);
+            worst = worst
+                .max((out.0 - prev.0).abs())
+                .max((out.1 - prev.1).abs());
+            prev = out;
+        }
+        assert!(worst < 0.05, "worst step {worst}");
     }
 }

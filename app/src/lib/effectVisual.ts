@@ -1,4 +1,5 @@
 import { freqToX, xToFreq } from './eqEight';
+import { signedText } from './knob';
 
 export const VIS_W = 200;
 export const VIS_H = 68;
@@ -13,9 +14,10 @@ export interface EqCurve {
 }
 
 export interface DelayVisual {
-	taps: { x: number; y1: number; y2: number; side: 'dry' | 'l' | 'r' }[];
+	taps: { x: number; y1: number; y2: number; side: 'dry' | 'l' | 'r' | 'stereo' }[];
 	midY: number;
 	fb: number;
+	pingPong: boolean;
 }
 
 export interface ReverbVisual {
@@ -39,6 +41,14 @@ export interface CrusherVisual {
 	midY: number;
 	bits: number;
 	ds: number;
+}
+
+export interface PitchVisual {
+	refWave: string;
+	shiftedWave: string;
+	midY: number;
+	pitchTag: string;
+	formantTag: string;
 }
 
 export function buildEqCurve(params: number[]): EqCurve {
@@ -66,7 +76,8 @@ export function buildEqCurve(params: number[]): EqCurve {
 }
 
 export function buildDelayVisual(params: number[]): DelayVisual {
-	const [beats = 0.75, fb = 0.4, mix = 0.3] = params;
+	const [beats = 0.75, fb = 0.4, mix = 0.3, pingPongRaw = 0] = params;
+	const pingPong = pingPongRaw >= 0.5;
 	const midY = VIS_H / 2;
 	const maxH = midY - PAD - 2;
 	const taps: DelayVisual['taps'] = [
@@ -78,11 +89,15 @@ export function buildDelayVisual(params: number[]): DelayVisual {
 		if (t > 4.0 || amp < 0.03) break;
 		const x = 12 + (t / 4.0) * (VIS_W - 22);
 		const h = Math.max(2, amp * maxH);
-		const left = i % 2 === 1;
-		taps.push({ x, y1: left ? midY - h : midY, y2: left ? midY : midY + h, side: left ? 'l' : 'r' });
+		if (pingPong) {
+			const left = i % 2 === 1;
+			taps.push({ x, y1: left ? midY - h : midY, y2: left ? midY : midY + h, side: left ? 'l' : 'r' });
+		} else {
+			taps.push({ x, y1: midY - h, y2: midY + h, side: 'stereo' });
+		}
 		amp *= Math.max(0.05, fb);
 	}
-	return { taps, midY, fb };
+	return { taps, midY, fb, pingPong };
 }
 
 export function buildReverbVisual(params: number[]): ReverbVisual {
@@ -181,4 +196,44 @@ export function buildCrusherVisual(params: number[]): CrusherVisual {
 		crushed += i === 0 ? `M ${x.toFixed(1)} ${(midY - out * amp).toFixed(1)}` : ` L ${x.toFixed(1)} ${(midY - out * amp).toFixed(1)}`;
 	}
 	return { clean, crushed, midY, bits: Math.round(bits), ds: Math.round(ds) };
+}
+
+export function buildPitchVisual(params: number[]): PitchVisual {
+	const [pitch = 0, fine = 0, formant = 0, preserveRaw = 1, mix = 1] = params;
+	const totalSt = pitch + fine / 100;
+	const ratio = Math.pow(2, Math.max(-18, Math.min(18, totalSt)) / 12);
+	const midY = VIS_H / 2 + 4;
+	const amp = VIS_H / 2 - PAD - 10;
+	const wetAmp = amp * (0.35 + Math.max(0, Math.min(1, mix)) * 0.65);
+	const steps = 96;
+	let refWave = '';
+	let shiftedWave = '';
+	for (let i = 0; i <= steps; i++) {
+		const frac = i / steps;
+		const x = PAD + frac * (VIS_W - PAD * 2);
+		const angle = frac * 2 * Math.PI * 2;
+		const refY = midY - Math.sin(angle) * amp;
+		const shiftY = midY - Math.sin(angle * ratio) * wetAmp;
+		refWave += i === 0 ? `M ${x.toFixed(1)} ${refY.toFixed(1)}` : ` L ${x.toFixed(1)} ${refY.toFixed(1)}`;
+		shiftedWave += i === 0 ? `M ${x.toFixed(1)} ${shiftY.toFixed(1)}` : ` L ${x.toFixed(1)} ${shiftY.toFixed(1)}`;
+	}
+	const pitchRounded = Math.round(pitch * 10) / 10;
+	const fineRounded = Math.round(fine * 10) / 10;
+	const pitchTag =
+		pitchRounded !== 0 && fineRounded !== 0
+			? `${signedText(pitchRounded)} st ${signedText(fineRounded)} ct`
+			: pitchRounded !== 0
+				? `${signedText(pitchRounded)} st`
+				: fineRounded !== 0
+					? `${signedText(fineRounded)} ct`
+					: '0 st';
+	const formantRounded = Math.round(formant * 10) / 10;
+	const preserve = preserveRaw >= 0.5;
+	const formantTag =
+		formantRounded !== 0
+			? `FMT ${signedText(formantRounded)} st`
+			: preserve
+				? 'FMT ON'
+				: 'FMT OFF';
+	return { refWave, shiftedWave, midY, pitchTag, formantTag };
 }

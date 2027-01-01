@@ -8,6 +8,7 @@
 		buildEqCurve,
 		buildLfoVisual,
 		buildPhaserPath,
+		buildPitchVisual,
 		buildReverbVisual
 	} from '$lib/effectVisual';
 	import { trackColor } from '$lib/palette';
@@ -71,6 +72,9 @@
 	const crusherCurve = $derived(
 		effect.kind === 'bitCrusher' ? buildCrusherVisual(effect.params) : null
 	);
+	const pitchVis = $derived(
+		effect.kind === 'pitchShifter' ? buildPitchVisual(effect.params) : null
+	);
 </script>
 
 <div class="fx-vis" style="--fx-accent: {accent}">
@@ -88,10 +92,15 @@
 			{/each}
 			<line x1="6" y1={delayTaps.midY} x2={VIS_W - 6} y2={delayTaps.midY} class="grid" />
 			{#each delayTaps.taps as tap, i (i)}
-				<line x1={tap.x} y1={tap.y1} x2={tap.x} y2={tap.y2} class={tap.side === 'dry' ? 'tap-dry' : tap.side === 'l' ? 'tap-l' : 'tap-r'} />
+				<line x1={tap.x} y1={tap.y1} x2={tap.x} y2={tap.y2} class={tap.side === 'dry' ? 'tap-dry' : tap.side === 'r' ? 'tap-r' : 'tap-l'} />
 			{/each}
-			<text x="5" y="11" class="tag">L</text>
-			<text x="5" y={VIS_H - 4} class="tag">R</text>
+			{#if delayTaps.pingPong}
+				<text x="5" y="11" class="tag">L</text>
+				<text x="5" y={VIS_H - 4} class="tag">R</text>
+				<text x="16" y="11" class="tag">PING-PONG</text>
+			{:else}
+				<text x="5" y="11" class="tag">STEREO</text>
+			{/if}
 			<text x={VIS_W - 5} y="11" text-anchor="end" class="tag">FB {Math.round(delayTaps.fb * 100)}%</text>
 		{:else if reverbShape !== null}
 			{#each [0.33, 0.66] as frac (frac)}
@@ -122,6 +131,12 @@
 			<path d={crusherCurve.clean} class="ref-wave" />
 			<path d={crusherCurve.crushed} class="stroke" />
 			<text x="5" y="11" class="tag">{crusherCurve.bits}B / {crusherCurve.ds}X</text>
+		{:else if pitchVis !== null}
+			<line x1="6" y1={pitchVis.midY} x2={VIS_W - 6} y2={pitchVis.midY} class="grid" />
+			<path d={pitchVis.refWave} class="ref-wave" />
+			<path d={pitchVis.shiftedWave} class="stroke" />
+			<text x="5" y="11" class="tag">{pitchVis.pitchTag}</text>
+			<text x={VIS_W - 5} y="11" text-anchor="end" class="tag">{pitchVis.formantTag}</text>
 		{/if}
 	</svg>
 </div>

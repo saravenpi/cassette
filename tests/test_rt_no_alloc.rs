@@ -12,6 +12,7 @@ mod red_zone {
     use cassette::core::DEFAULT_SAMPLE_RATE;
     use cassette::core::MAX_TRACKS;
     use cassette::core::audio::SharedState;
+    use cassette::core::effects::{EffectHandoff, EffectInstance};
     use cassette::core::render::{MirroredBlock, MirroredNote, NO_SCOPE, RenderCore, RtCommand};
     use cassette::core::sample::{NO_SLOT, SampleMsg, SampleTable, Slot};
     use cassette::models::{Effect, EffectChain, EffectKind, Song};
@@ -576,5 +577,78 @@ mod red_zone {
             core.process(&mut out);
         });
         assert!(out.iter().any(|s| s.abs() > 0.0));
+    }
+
+    /// A pitch shifter into a classic delay, both away from their defaults.
+    fn pitch_and_delay_chain() -> EffectChain {
+        let mut pitch = Effect::new(EffectKind::PitchShifter);
+        pitch.id = 1;
+        pitch.params[..5].copy_from_slice(&[7.0, 15.0, -3.0, 1.0, 0.8]);
+        let mut delay = Effect::new(EffectKind::Delay);
+        delay.id = 2;
+        delay.params[..4].copy_from_slice(&[0.25, 0.5, 0.5, 0.0]);
+        EffectChain::from_effects(&[pitch, delay])
+    }
+
+    /// The edits to send while `chain` plays, each with the block it lands on:
+    /// new settings, a bypass, then an empty chain.
+    fn pitch_and_delay_edits(chain: EffectChain) -> [(usize, EffectChain); 3] {
+        let mut updated = chain;
+        updated.slots[0].params[0] = -5.0;
+        updated.slots[0].params[2] = 4.0;
+        updated.slots[0].params[3] = 0.0;
+        updated.slots[1].params[3] = 1.0;
+        let mut bypassed = updated;
+        bypassed.slots[0].enabled = false;
+        bypassed.slots[1].enabled = false;
+        [(12, updated), (24, bypassed), (36, EffectChain::EMPTY)]
+    }
+
+    /// Push a running instance of every effect in `chain` to track 0.
+    fn hand_off(chain: &EffectChain, producer: &mut rtrb::Producer<EffectHandoff>) {
+        for effect in chain.effects() {
+            let instance = Box::new(EffectInstance::new(effect.kind, DEFAULT_SAMPLE_RATE as f32));
+            producer
+                .push(EffectHandoff {
+                    track: 0,
+                    id: effect.id,
+                    instance,
+                })
+                .expect("handoff push");
+        }
+    }
+
+    #[test]
+    fn pitch_shifter_and_classic_delay_allocate_nothing() {
+        let mut core = RenderCore::new(&Song::new(), DEFAULT_SAMPLE_RATE);
+        let (mut handoff_prod, handoff_cons) = rtrb::RingBuffer::new(16);
+        let (return_prod, _return_cons) = rtrb::RingBuffer::new(16);
+        core.set_effect_rings(handoff_cons, return_prod);
+        let chain = pitch_and_delay_chain();
+        let edits = pitch_and_delay_edits(chain);
+        hand_off(&chain, &mut handoff_prod);
+        let note = RtCommand::NoteOn {
+            track: 0,
+            pitch: 60,
+            velocity: 100,
+        };
+        let mut out = vec![0.0f32; 1024 * 2];
+        let mut loudest = 0.0f32;
+
+        assert_no_alloc::assert_no_alloc(|| {
+            core.drain_effects();
+            core.apply(RtCommand::SetEffects { track: 0, chain });
+            core.apply(RtCommand::Play);
+            core.apply(note);
+            for block in 0..48 {
+                for (_, chain) in edits.into_iter().filter(|(at, _)| *at == block) {
+                    core.apply(RtCommand::SetEffects { track: 0, chain });
+                }
+                loudest = loudest.max(core.process(&mut out)[0]);
+            }
+        });
+
+        assert!(out.iter().all(|sample| sample.is_finite()));
+        assert!(loudest > 0.0);
     }
 }

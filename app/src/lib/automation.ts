@@ -1,5 +1,6 @@
 import { specFor } from './chain';
 import { beatsToPx } from './geometry';
+import { formatParam } from './knob';
 import type {
 	AutomationLaneView,
 	AutomationPoint,
@@ -177,6 +178,10 @@ export function formatAutomationValue(option: AutomationTargetOption, normalized
 	}
 	if (spec.unit === 'decibels') return `${native.toFixed(1)} dB`;
 	if (spec.unit === 'milliseconds') return `${native.toFixed(0)} ms`;
-	if (spec.unit === 'percent') return `${Math.round(native)}%`;
+	if (spec.unit === 'percent') {
+		const isEffect = typeof option.target === 'object' && 'effectParam' in option.target;
+		return `${Math.round(isEffect ? native * 100 : native)}%`;
+	}
+	if (spec.unit === 'semitones' || spec.unit === 'cents') return formatParam(native, spec);
 	return native.toFixed(2);
 }
