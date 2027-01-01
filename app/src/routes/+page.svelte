@@ -6,6 +6,7 @@
 	 */
 
 	import { onMount } from 'svelte';
+	import { listen } from '@tauri-apps/api/event';
 	import { getCurrentWebview } from '@tauri-apps/api/webview';
 
 	import ContextMenu from '$lib/components/ContextMenu.svelte';
@@ -15,6 +16,7 @@
 	import Timeline from '$lib/components/Timeline.svelte';
 	import Mixer from '$lib/components/Mixer.svelte';
 	import MissingSamplesModal from '$lib/components/MissingSamplesModal.svelte';
+	import QuitConfirmModal from '$lib/components/QuitConfirmModal.svelte';
 	import Settings from '$lib/components/Settings.svelte';
 	import Transport from '$lib/components/Transport.svelte';
 	import { AUDIO_EXTS } from '$lib/audio';
@@ -24,12 +26,14 @@
 	import { freeStart, gridStep, snapBeats } from '$lib/geometry';
 	import { projectTitle } from '$lib/project';
 	import { missingSamplesStore } from '$lib/missingSamples.svelte';
+	import { quitConfirmStore, shouldConfirmQuit } from '$lib/quitConfirm.svelte';
 	import { session } from '$lib/session.svelte';
 	import { settingsStore } from '$lib/settings.svelte';
 
 	function onWindowKeyDown(event: KeyboardEvent): void {
 		if (event.key === ',' && (event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey) {
 			event.preventDefault();
+			if (quitConfirmStore.openState) return;
 			settingsStore.toggle();
 			return;
 		}
@@ -49,7 +53,7 @@
 			) {
 				return;
 			}
-			if (settingsStore.isOpen || missingSamplesStore.openState) {
+			if (settingsStore.isOpen || missingSamplesStore.openState || quitConfirmStore.openState) {
 				return;
 			}
 			event.preventDefault();
@@ -84,6 +88,38 @@
 		} else if (!signature) {
 			lastMissingSignature = '';
 		}
+	});
+
+	onMount(() => {
+		if (typeof window === 'undefined') return;
+		if (!('__TAURI_INTERNALS__' in window)) {
+			const onBeforeUnload = (event: BeforeUnloadEvent): void => {
+				if (
+					shouldConfirmQuit(
+						session.snapshot?.projectDirty ?? false,
+						quitConfirmStore.allowingQuit
+					)
+				) {
+					event.preventDefault();
+				}
+			};
+			window.addEventListener('beforeunload', onBeforeUnload);
+			return () => window.removeEventListener('beforeunload', onBeforeUnload);
+		}
+		let disposed = false;
+		let unlistenQuit: (() => void) | undefined;
+		void listen('quit-requested', () => {
+			if (!quitConfirmStore.allowingQuit) {
+				quitConfirmStore.open();
+			}
+		}).then((cleanup) => {
+			if (disposed) cleanup();
+			else unlistenQuit = cleanup;
+		});
+		return () => {
+			disposed = true;
+			unlistenQuit?.();
+		};
 	});
 
 	onMount(() => {
@@ -168,6 +204,7 @@
 <ContextMenu />
 <Settings />
 <MissingSamplesModal />
+<QuitConfirmModal />
 
 <style>
 	.app {

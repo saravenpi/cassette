@@ -192,3 +192,8 @@ const spectrums = new Map<string, Promise<ClipSpectrum>>();
 export function loadSpectrum(path: string): Promise<ClipSpectrum> {
 	return cachedRequest(spectrums, path, () => readSpectrum(path));
 }
+
+/** Allow the process to exit without prompting for unsaved changes. */
+export async function confirmQuit(): Promise<void> {
+	await invoke<void>('confirm_quit');
+}

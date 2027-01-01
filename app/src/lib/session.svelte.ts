@@ -1032,17 +1032,19 @@ class Session {
 	}
 
 	/** Save the project to its remembered path, or ask for one if never saved. */
-	async saveProject(pick: (name?: string) => Promise<string | null> = pickSaveProject): Promise<void> {
+	async saveProject(pick: (name?: string) => Promise<string | null> = pickSaveProject): Promise<boolean> {
 		try {
 			this.saving = true;
 			try {
 				const event = await resolveSaveAction(this.snapshot?.projectPath ?? null, () => pick());
-				if (event !== null) await this.send(event);
+				if (event === null) return false;
+				return await this.flushAndSend(event);
 			} finally {
 				this.saving = false;
 			}
 		} catch (error) {
 			this.fail(error, 'send');
+			return false;
 		}
 	}
 
@@ -1052,7 +1054,7 @@ class Session {
 			this.saving = true;
 			try {
 				const event = await resolveSaveAsAction(() => pick());
-				if (event !== null) await this.send(event);
+				if (event !== null) await this.flushAndSend(event);
 			} finally {
 				this.saving = false;
 			}

@@ -6,6 +6,7 @@
 
 import { intentFor, isAppKey, isChord, localFor, noteFor, pitchFor, repeats } from './keys';
 import { missingSamplesStore } from './missingSamples.svelte';
+import { quitConfirmStore } from './quitConfirm.svelte';
 import { settingsStore } from './settings.svelte';
 import type { EngineEvent } from './wire';
 
@@ -90,7 +91,13 @@ export function attachKeyboard(host: KeyboardHost): () => void {
 	}
 
 	function onKeyDown(event: KeyboardEvent): void {
-		if (host.exporting || settingsStore.isOpen || missingSamplesStore.openState) return;
+		if (
+			host.exporting ||
+			settingsStore.isOpen ||
+			missingSamplesStore.openState ||
+			quitConfirmStore.openState
+		)
+			return;
 		const inTextInput =
 			event.target instanceof Element &&
 			event.target.closest('input:not([type="range"]):not([type="checkbox"]), textarea, [contenteditable="true"]') !== null;
@@ -235,7 +242,7 @@ export function attachKeyboard(host: KeyboardHost): () => void {
 	}
 
 	function onKeyUp(event: KeyboardEvent): void {
-		if (settingsStore.isOpen || missingSamplesStore.openState) {
+		if (settingsStore.isOpen || missingSamplesStore.openState || quitConfirmStore.openState) {
 			releaseAll();
 			return;
 		}

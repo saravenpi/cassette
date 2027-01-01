@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { pickAudioFile, pickFolder } from '$lib/api';
+	import { focusFirst, trapTab } from '$lib/focusTrap';
 	import { missingSamplesStore } from '$lib/missingSamples.svelte';
+	import { quitConfirmStore } from '$lib/quitConfirm.svelte';
 	import { session } from '$lib/session.svelte';
 
 	const snapshot = $derived(session.snapshot);
@@ -11,9 +13,6 @@
 		const idx = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
 		return idx > 0 ? path.slice(0, idx) : null;
 	});
-
-	const FOCUSABLE =
-		'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 	let busy = $state(false);
 	let dialogEl = $state<HTMLDivElement | null>(null);
@@ -50,7 +49,7 @@
 	}
 
 	function onKeyDown(event: KeyboardEvent): void {
-		if (!missingSamplesStore.openState) return;
+		if (!missingSamplesStore.openState || quitConfirmStore.openState) return;
 		if (event.key === 'Escape') {
 			event.preventDefault();
 			event.stopPropagation();
@@ -58,41 +57,14 @@
 			missingSamplesStore.close();
 			return;
 		}
-		if (event.key === 'Tab') {
-			event.stopPropagation();
-			event.stopImmediatePropagation();
-			const focusable = dialogEl
-				? Array.from(dialogEl.querySelectorAll<HTMLElement>(FOCUSABLE))
-				: [];
-			if (focusable.length === 0) {
-				event.preventDefault();
-				dialogEl?.focus();
-				return;
-			}
-			const first = focusable[0];
-			const last = focusable[focusable.length - 1];
-			const active = document.activeElement;
-			if (event.shiftKey) {
-				if (!dialogEl?.contains(active) || active === first) {
-					event.preventDefault();
-					last.focus();
-				}
-			} else if (!dialogEl?.contains(active) || active === last) {
-				event.preventDefault();
-				first.focus();
-			}
-		}
+		if (event.key === 'Tab') trapTab(event, dialogEl);
 	}
 
 	$effect(() => {
 		if (!missingSamplesStore.openState) return;
 		const previouslyFocused =
 			document.activeElement instanceof HTMLElement ? document.activeElement : null;
-		const el = dialogEl;
-		if (el) {
-			const first = el.querySelector<HTMLElement>(FOCUSABLE);
-			(first ?? el).focus();
-		}
+		focusFirst(dialogEl);
 		window.addEventListener('keydown', onKeyDown, true);
 		return () => {
 			window.removeEventListener('keydown', onKeyDown, true);

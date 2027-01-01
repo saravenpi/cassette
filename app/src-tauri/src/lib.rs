@@ -11,6 +11,8 @@
 //! sounds the moment the key goes down. Timing, synthesis and the meters all stay
 //! in the engine; the webview only draws.
 
+mod quit;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
@@ -298,9 +300,7 @@ fn select_midi_input(
     midi: State<'_, MidiState>,
     commands: State<'_, Commands>,
 ) -> Result<Option<String>, String> {
-    let mut manager = midi
-        .lock()
-        .map_err(|error| format!("cassette: {error}"))?;
+    let mut manager = midi.lock().map_err(|error| format!("cassette: {error}"))?;
     let tx = commands.inner().clone();
     manager
         .connect(port.as_deref(), move |event| {
@@ -575,7 +575,7 @@ pub fn run() {
     let (commands, receiver) = unbounded::<Event>();
     let published = snapshot.clone();
 
-    tauri::Builder::default()
+    quit::install(tauri::Builder::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -606,10 +606,12 @@ pub fn run() {
             select_midi_input,
             start_audio_recording,
             stop_audio_recording,
-            scope
+            scope,
+            quit::confirm_quit
         ])
-        .run(tauri::generate_context!())
-        .expect("cassette: the tauri runtime failed");
+        .build(tauri::generate_context!())
+        .expect("cassette: the tauri runtime failed")
+        .run(quit::guard);
 }
 
 #[cfg(test)]
